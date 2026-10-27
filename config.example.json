@@ -1,0 +1,83 @@
+{
+  "language": "auto",
+  "fps": 30,
+
+  "video": {
+    "mov_codec": "qtrle"
+  },
+
+  "canvas": {
+    "width": 1280,
+    "height": 720,
+    "background": [24, 24, 28, 255]
+  },
+
+  "character": {
+    "path": "assets/character.png",
+    "x": 640,
+    "y": 400,
+    "scale": 0.9,
+    "breath": {
+      "enabled": true,
+      "scale": 0.006,
+      "period": 3.2,
+      "ground": true,
+      "min_gap": 1.0
+    },
+    "speech_bounce": {
+      "enabled": true,
+      "amplitude_y": 6,
+      "frequency": 1.0,
+      "decay": 0.01,
+      "squash": 0.02,
+      "ground": true,
+      "lead": 0.06,
+      "release": 0.25,
+      "bridge": 0.4,
+      "attack": 0.05,
+      "mode": "voiced",
+      "squash_h": 0.016
+    },
+    "spin": {
+      "enabled": false,
+      "period": 3.0
+    }
+  },
+
+  "mouth": {
+    "mode": "overlay",
+    "anchor_x": 640,
+    "anchor_y": 480,
+    "scale": 1.0,
+    "shapes": {
+      "A": "assets/mouth/a.png",
+      "I": "assets/mouth/i.png",
+      "U": "assets/mouth/u.png",
+      "E": "assets/mouth/e.png",
+      "O": "assets/mouth/o.png",
+      "closed": "assets/mouth/closed.png"
+    },
+    "aliases": {},
+    "offsets": {}
+  },
+
+  "eyes": {
+    "closed_path": null,
+    "anchor_x": 640,
+    "anchor_y": 380,
+    "scale": 1.0,
+    "blink_min_interval": 2.0,
+    "blink_max_interval": 4.6,
+    "blink_duration": 0.12
+  },
+
+  "timing": {
+    "consonant_lead": 0.07,
+    "glide_lead": 0.09,
+    "coda_closure": 0.10,
+    "gap_threshold": 0.06,
+    "min_segment": 0.025,
+    "default_shape": "closed",
+    "tail_seconds": 0.3
+  }
+}

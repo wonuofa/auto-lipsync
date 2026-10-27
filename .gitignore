@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# 虚拟环境
+.venv/
+
+# 本机运行状态 / 个人设置
+.lipsync_gui.json
+presets.user.json
+.workbuddy/
+
+# 历史备份（本地回滚用，不上库）
+backups/
+
+# 测试产物与渲染输出
+*.mp4
+*.mov
+*.webm
+demo/_test_*/
+demo/_diff_*.png
+demo/_cpu_*.png
+demo/_gpu_*.png

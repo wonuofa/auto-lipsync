@@ -1,0 +1,21 @@
+# ===== 自动对口型动画生成器 依赖 =====
+# 核心依赖（MIDI 路径，必须安装）
+mido>=1.3.0            # MIDI 文件解析
+pillow>=10.0.0         # PNG 素材读取、逐帧合成
+pypinyin>=0.50.0       # 中文 汉字→拼音（声母/韵母）
+pykakasi>=2.2.1        # 日文 汉字/片假名→平假名
+cmudict>=1.0.0         # 英文 词典（CMU ARPAbet，离线）
+imageio-ffmpeg>=0.4.9  # 自带 ffmpeg 二进制，用于编码 mp4/webm
+
+# ===== 可选依赖（仅音频路径需要，MIDI 用户不需要）=====
+# 音频文件自动识别歌词/逐字对齐时使用：
+#   pip install whisperx
+# 注意：whisperx 依赖 torch，建议在 Python 3.10 ~ 3.12 环境下安装。
+
+# ===== 可选依赖（GPU 渲染，仅 MP4）=====
+#   pip install moderngl
+# 勾选界面里的"GPU 渲染"后生效；无显卡/驱动不支持时自动回退 CPU。
+
+# ===== 可选依赖（时间轴编辑窗口的有声预览）=====
+sounddevice>=0.4.6    # 音频播放（样本级 seek）；缺失时时间轴窗口降级为无声
+numpy>=1.26           # 音频数据容器；缺失时同上降级
