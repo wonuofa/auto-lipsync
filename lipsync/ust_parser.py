@@ -17,90 +17,14 @@ from pathlib import Path
 from .midi_parser import Syllable
 
 # ============================================================================
-# 罗马音 → 平假名（UTAU 常见写法；识别不了的原样返回）
-# ============================================================================
+# 罗马音 → 平假名：统一实现放在 romaji.py（MIDI / UST / 字幕共用同一套字库）
 
-_ROMAJI = {
-    # 三字母拗音/特殊
-    "kya": "きゃ", "kyu": "きゅ", "kyo": "きょ",
-    "gya": "ぎゃ", "gyu": "ぎゅ", "gyo": "ぎょ",
-    "sha": "しゃ", "shu": "しゅ", "sho": "しょ", "she": "しぇ", "shi": "し",
-    "ja": "じゃ", "ju": "じゅ", "jo": "じょ", "je": "じぇ", "ji": "じ",
-    "cha": "ちゃ", "chu": "ちゅ", "cho": "ちょ", "che": "ちぇ", "chi": "ち",
-    "nya": "にゃ", "nyu": "にゅ", "nyo": "にょ",
-    "hya": "ひゃ", "hyu": "ひゅ", "hyo": "ひょ",
-    "bya": "びゃ", "byu": "びゅ", "byo": "びょ",
-    "pya": "ぴゃ", "pyu": "ぴゅ", "pyo": "ぴょ",
-    "mya": "みゃ", "myu": "みゅ", "myo": "みょ",
-    "rya": "りゃ", "ryu": "りゅ", "ryo": "りょ",
-    "tsu": "つ", "tsa": "つぁ", "tsi": "つぃ", "tse": "つぇ", "tso": "つぉ",
-    "fa": "ふぁ", "fi": "ふぃ", "fe": "ふぇ", "fo": "ふぉ",
-    "va": "ゔぁ", "vi": "ゔぃ", "vu": "ゔ", "ve": "ゔぇ", "vo": "ゔぉ",
-    "ltu": "っ", "xtu": "っ",
-    # 两字母
-    "ka": "か", "ki": "き", "ku": "く", "ke": "け", "ko": "こ",
-    "ga": "が", "gi": "ぎ", "gu": "ぐ", "ge": "げ", "go": "ご",
-    "sa": "さ", "su": "す", "se": "せ", "so": "そ",
-    "za": "ざ", "zu": "ず", "ze": "ぜ", "zo": "ぞ",
-    "ta": "た", "te": "て", "to": "と",
-    "da": "だ", "de": "で", "do": "ど",
-    "na": "な", "ni": "に", "nu": "ぬ", "ne": "ね", "no": "の",
-    "ha": "は", "hi": "ひ", "fu": "ふ", "he": "へ", "ho": "ほ",
-    "ba": "ば", "bi": "び", "bu": "ぶ", "be": "べ", "bo": "ぼ",
-    "pa": "ぱ", "pi": "ぴ", "pu": "ぷ", "pe": "ぺ", "po": "ぽ",
-    "ma": "ま", "mi": "み", "mu": "む", "me": "め", "mo": "も",
-    "ya": "や", "yu": "ゆ", "yo": "よ",
-    "ra": "ら", "ri": "り", "ru": "る", "re": "れ", "ro": "ろ",
-    "wa": "わ", "wo": "を",
-    "si": "し", "zi": "じ", "ti": "ち", "di": "ぢ", "tu": "つ", "du": "づ",
-    "hu": "ふ", "wi": "うぃ", "we": "うぇ", "ye": "いぇ",
-    # 单字母
-    "a": "あ", "i": "い", "u": "う", "e": "え", "o": "お", "n": "ん",
-}
-
-_ROMAJI_KEYS = sorted(_ROMAJI, key=len, reverse=True)
-
-
-def _norm_lyric(token: str) -> str:
-    """UST 歌词归一化。
-
-    - 已是 CJK/假名：原样；
-    - 纯拉丁字母：能切成合法拼音音节的视为**中文拼音罗马音**（保留原文，
-      下游中文路径解析，口型与假名等价）；转不成拼音的才按日文罗马音转假名。
-    """
-    from .g2p import looks_like_pinyin
-
-    if any(not ch.isascii() for ch in token):
-        return token
-    if looks_like_pinyin(token):
-        return token
-    return romaji_to_kana(token)
+from .romaji import romaji_to_kana as _romaji_to_kana
 
 
 def romaji_to_kana(text: str) -> str:
-    """整段罗马音 → 平假名。含非 ASCII 字符或无法完整转换时原样返回。"""
-    t = text.strip()
-    if not t or not t.isascii() or not t.isalpha():
-        return text
-    t = t.lower()
-    out: list[str] = []
-    i = 0
-    while i < len(t):
-        # 促音：重复辅音 → っ
-        if i + 1 < len(t) and t[i] == t[i + 1] and t[i] != "n" and t[i] in "bcdfg hjkmprstvwyz".replace(" ", ""):
-            out.append("っ")
-            i += 1
-            continue
-        matched = False
-        for key in _ROMAJI_KEYS:
-            if t.startswith(key, i):
-                out.append(_ROMAJI[key])
-                i += len(key)
-                matched = True
-                break
-        if not matched:
-            return text  # 无法完整转换就放弃（可能是英文歌词）
-    return "".join(out)
+    """整段罗马音 → 平假名；无法完整转换时原样返回（保持 UST 旧的宽松语义）。"""
+    return _romaji_to_kana(text) or text
 
 
 # ============================================================================

@@ -24,6 +24,12 @@ EXTENDED_FALLBACK = {
 DEFAULT_CONFIG = {
     "language": "auto",            # auto / zh / ja / en
     "fps": 30,
+    "video": {
+        "mov_codec": "prores",     # 透明 MOV 编码器：prores / qtrle
+        # 渲染质量：fast = 预缩放小图 + BILINEAR（快一个数量级，肉眼几乎无差）
+        #           high = 原图 + LANCZOS（旧行为，最慢）
+        "render_quality": "fast",
+    },
 
     "canvas": {
         "width": 1280,
@@ -81,6 +87,24 @@ DEFAULT_CONFIG = {
             "gain": 1.0,           # 增益 0~3
             "smooth_ms": 150,      # 平滑窗 50~500ms
         },
+        # 红温：识别「长乐句」，在乐句结尾前 lead 秒开始升温，到结尾最红，然后 Q 弹回弹
+        "heat": {
+            "enabled": False,
+            "min_duration": 6.0,   # 连续发声合并后 ≥ 该秒数才算"长乐句"
+            "gap": 0.5,            # 间断不超过该秒数仍算同一乐句（跨换气）
+            "lead": 2.0,           # 结尾前多少秒到达最红
+            "hold": 0.2,           # 到达最红后再保持多少秒
+            "stretch": 0.25,       # 最大横向拉伸（0.25 = 宽 1.25 倍）
+            "color_max": 0.7,      # 红度上限 0~1
+            "release": 0.6,        # 回弹时长（秒）
+            "overshoot": 0.35,     # 回弹过冲 0~1（越大摆得越久越 Q）
+            # 与其它动画的叠加关系：True=叠加（照常），False=红温期间让位
+            "stack_breath": False,
+            "stack_bounce": True,
+            "stack_spin": True,
+            "stack_keyframe": True,
+            "stack_pulse": True,
+        },
     },
 
     "mouth": {
@@ -129,6 +153,13 @@ DEFAULT_CONFIG = {
         "min_segment": 0.025,       # 单个口型片段的最短时长（防止闪烁）
         "default_shape": "closed",  # 无歌词 / 间隙时的默认口型
         "tail_seconds": 0.3,        # 视频结尾留白秒数
+        # 同元音口型变体：长音 / 相同元音连读时自动换用同元音的另一张素材
+        # （素材命名 character_a2.png / mouth/a2.png，没有第二张则不生效）
+        "vowel_variant": {
+            "enabled": False,
+            "min_duration": 0.8,    # 单段元音持续 ≥ 该秒数才切分
+            "switch_at": 0.6,       # 切分位置（0.3~0.9）
+        },
     },
 }
 

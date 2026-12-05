@@ -68,6 +68,39 @@ class Assets:
 
         self._rcache: dict[tuple[str, int, int, bool], Image.Image] = {}
 
+        # ---- 预缩放与重采样策略 ----
+        # 大图（如 4500×6000 立绘）每帧都从原图重采样代价极高；动画又让目标尺寸
+        # 每帧变化、缓存几乎不命中。做法：加载后先精细缩到「画布 × 1.35」一次，
+        # 之后每帧都从这张小图采样，成本下降一个数量级。
+        cw = int(cfg["canvas"]["width"])
+        ch = int(cfg["canvas"]["height"])
+        self._pre_max_w = max(1, int(cw * 1.35))
+        self._pre_max_h = max(1, int(ch * 1.35))
+        quality = str((cfg.get("video") or {}).get("render_quality", "fast"))
+        self.high_quality = quality == "high"
+        # 高质量模式保持旧行为：不预缩放 + LANCZOS
+        self._resample = Image.LANCZOS if self.high_quality else Image.BILINEAR
+        self._pre_cache: dict[int, Image.Image] = {}
+
+    def _prepared(self, img: Image.Image) -> Image.Image:
+        """超过画布 1.35 倍的图先缩一次（LANCZOS），之后每帧都从这张图采样。"""
+        w, h = img.size
+        if self.high_quality or (w <= self._pre_max_w and h <= self._pre_max_h):
+            return img
+        hit = self._pre_cache.get(id(img))
+        if hit is not None:
+            return hit
+        ratio = min(self._pre_max_w / w, self._pre_max_h / h)
+        nw = max(1, round(w * ratio))
+        nh = max(1, round(h * ratio))
+        # 大比例缩小时先按整数倍 reduce（盒式平均，极快），再补一次精细缩放；
+        # 4500×6000 → 1296×1728 这种场景比一步 LANCZOS 快 3-5 倍
+        step = int(min(w / max(nw, 1), h / max(nh, 1)))
+        base = img.reduce(step) if step >= 2 else img
+        small = base.resize((nw, nh), Image.BICUBIC)
+        self._pre_cache[id(img)] = small
+        return small
+
     def resized(self, key: str, img: Image.Image, sx: float, sy: float,
                 flip: bool = False) -> Image.Image:
         """按 (素材, 目标尺寸, 是否镜像) 缓存缩放结果，渲染循环里避免每帧重复 LANCZOS。"""
@@ -81,7 +114,13 @@ class Assets:
         k = (key, w, h, flip)
         out = self._rcache.get(k)
         if out is None:
-            out = img if (w, h) == img.size else img.resize((w, h), Image.LANCZOS)
+            src = self._prepared(img)
+            if (w, h) == src.size:
+                out = src
+            elif (w, h) == img.size:
+                out = img
+            else:
+                out = src.resize((w, h), self._resample)
             if flip:
                 out = out.transpose(Image.FLIP_LEFT_RIGHT)
             if len(self._rcache) > 96:
@@ -477,6 +516,118 @@ def _audio_pulse_mult(cfg: dict, t: float) -> float | None:
 
 
 # ============================================================================
+# 红温：连续发声 → 横向拉伸 + 变红；结束后 Q 弹回弹
+# ============================================================================
+
+
+def _heat_segments(timeline, gap: float) -> list[tuple[float, float]]:
+    """把时间轴里的「连续发声」聚合成段（闭口段只要间隔 ≤ gap 就不打断）。"""
+    cached = getattr(timeline, "_heat_cache", None)
+    if cached and cached[0] == gap:
+        return cached[1]
+    segs: list[tuple[float, float]] = []
+    start = end = None
+    for a, b, shape in timeline.intervals:
+        if shape == "closed":
+            continue
+        if start is None:
+            start = a
+        elif a - end > max(0.0, gap):
+            segs.append((start, end))
+            start = a
+        end = b
+    if start is not None:
+        segs.append((start, end))
+    try:
+        timeline._heat_cache = (gap, segs)
+    except Exception:
+        pass
+    return segs
+
+
+def _heat_state(cfg: dict, timeline, t: float) -> tuple[float, float]:
+    """返回 (横向拉伸量, 颜色强度 0~1)。
+
+    语义：识别「长乐句」（连续发声合并后 ≥ min_duration），在乐句结尾前 lead 秒
+    开始升温，**到结尾时刻达到最红**，保持 hold 秒后 Q 弹回弹。
+    不按"开头计时"，所以句子内部的小停顿不会造成反复闪红。
+    """
+    h = cfg["character"].get("heat") or {}
+    if not h.get("enabled"):
+        return 0.0, 0.0
+    segs = _heat_segments(timeline, float(h.get("gap", 0.5)))
+    if not segs:
+        return 0.0, 0.0
+
+    min_d = max(0.2, float(h.get("min_duration", 6.0)))
+    lead = max(0.05, float(h.get("lead", 2.0)))
+    hold = max(0.0, float(h.get("hold", 0.2)))
+    stretch = max(0.0, float(h.get("stretch", 0.25)))
+    cmax = min(1.0, max(0.0, float(h.get("color_max", 0.7))))
+    release = max(0.05, float(h.get("release", 0.6)))
+    over = min(1.0, max(0.0, float(h.get("overshoot", 0.35))))
+
+    rebound = None
+    for s, e in segs:
+        if e - s < min_d:          # 不是长乐句，不参与
+            continue
+        start_t = max(s, e - lead)  # 升温起点（乐句太短就从句首开始）
+        if t < start_t:
+            continue
+        if t < e:                   # 升温：到结尾刚好最红
+            k = (t - start_t) / max(1e-6, e - start_t)
+            k = min(1.0, max(0.0, k))
+            return stretch * k, cmax * k
+        if t < e + hold:            # 最红保持
+            return stretch, cmax
+        if t < e + hold + release:  # Q 弹回弹
+            dt = t - e - hold
+            tau = release * (0.12 + over * 1.1)
+            freq = (0.5 + over * 1.6) / (2.0 * release)
+            osc = math.exp(-dt / tau) * math.cos(2.0 * math.pi * freq * dt)
+            cand = (stretch * osc, cmax * max(0.0, 1.0 - dt / release))
+            # 多个乐句重叠时取摆幅最大的那个，避免互相打断
+            if rebound is None or abs(cand[0]) > abs(rebound[0]):
+                rebound = cand
+    return rebound or (0.0, 0.0)
+
+
+def _heat_weight(cfg: dict, timeline, t: float, fade: float = 0.3) -> float:
+    """红温让位强度 0~1（升温期渐入、回弹结束渐出）。"""
+    h = cfg["character"].get("heat") or {}
+    if not h.get("enabled"):
+        return 0.0
+    segs = _heat_segments(timeline, float(h.get("gap", 0.5)))
+    if not segs:
+        return 0.0
+    min_d = max(0.2, float(h.get("min_duration", 6.0)))
+    lead = max(0.05, float(h.get("lead", 2.0)))
+    hold = max(0.0, float(h.get("hold", 0.2)))
+    for s, e in segs:
+        if e - s < min_d:
+            continue
+        start_t = max(s, e - lead)
+        end_t = e + hold
+        if start_t <= t < start_t + fade:
+            return min(1.0, (t - start_t) / fade)
+        if start_t + fade <= t < end_t:
+            return 1.0
+        if end_t <= t < end_t + fade:
+            return max(0.0, 1.0 - (t - end_t) / fade)
+    return 0.0
+
+
+def tint_rgba(img: Image.Image, k: float,
+              color: tuple[int, int, int] = (255, 48, 32)) -> Image.Image:
+    """把图像往红色混合 k（0~1），alpha 保持不变（避免透明边缘发红边）。"""
+    if k <= 0.002:
+        return img
+    layer = Image.new("RGBA", img.size, (color[0], color[1], color[2], 0))
+    layer.putalpha(img.getchannel("A"))
+    return Image.blend(img, layer, min(1.0, k))
+
+
+# ============================================================================
 # 单帧合成
 # ============================================================================
 
@@ -546,6 +697,29 @@ def plan_frame(
     cx = char_cfg["x"]
     cy = char_cfg["y"]
     s_base = char_cfg.get("scale", 1.0)  # 不含呼吸的基础缩放
+
+    # ---- 红温：拉伸量 / 让位权重 ----
+    heat_cfg = char_cfg.get("heat") or {}
+    heat_sx, heat_color = _heat_state(cfg, timeline, t)
+    hw = _heat_weight(cfg, timeline, t) if heat_cfg.get("enabled") else 0.0
+
+    def _hold(value: float, stack_key: str, neutral: float) -> float:
+        """红温让位：未勾选叠加时，把该动画量往中性值拉回。"""
+        if hw <= 0 or heat_cfg.get(stack_key, True):
+            return value
+        return neutral + (value - neutral) * (1.0 - hw)
+
+    breath = _hold(breath, "stack_breath", 1.0)
+    bdy = _hold(bdy, "stack_bounce", 0.0)
+    bsy = _hold(bsy, "stack_bounce", 1.0)
+    bsx = _hold(bsx, "stack_bounce", 1.0)
+    spin_sx = _hold(spin_sx, "stack_spin", 1.0)
+    kf_dx = _hold(kf_dx, "stack_keyframe", 0.0)
+    kf_dy = _hold(kf_dy, "stack_keyframe", 0.0)
+    kf_sx = _hold(kf_sx, "stack_keyframe", 1.0)
+    kf_sy = _hold(kf_sy, "stack_keyframe", 1.0)
+    pulse = _hold(pulse, "stack_pulse", 1.0)
+
     s = s_base * breath
 
     # 双脚固定：弹跳（ground）或呼吸（breath.ground）任一开，缩放就以脚底为锚点
@@ -563,7 +737,8 @@ def plan_frame(
     # 通道归属（正交叠加，互不覆盖）：
     #   弹跳 → dy/sy(bsy)/sx(bsx)；陀螺转 → sx(spin_sx)/flip；
     #   双关键帧 → dx/dy/sx/sy(kf_*)；音频响应 → 整体缩放(pulse)；呼吸 → s（最低权重）
-    sx = s * bsx * spin_sx * kf_sx * pulse
+    #   红温 → sx 额外乘 (1+heat_sx)，颜色通道单独处理
+    sx = s * bsx * spin_sx * kf_sx * pulse * (1.0 + heat_sx)
     sy = s * bsy * kf_sy * pulse
     dy = bdy + kf_dy
     cx = cx + kf_dx
@@ -634,7 +809,11 @@ def plan_frame(
                               spin_flip))
 
     # ---- 眨眼 ----
-    if assets.eyes_closed is not None and _is_blinking(blinks, t):
+    # 已有「闭眼立绘」时，眨眼完全由整图切换完成，不能再叠一张闭眼贴图
+    # （否则脸上会出现两套眼睛：一套是整图，一套是贴图）
+    has_closed_eye_art = bool((cfg.get("mouth") or {}).get("closed_eye_shapes"))
+    if (assets.eyes_closed is not None and not has_closed_eye_art
+            and _is_blinking(blinks, t)):
         eyes_cfg = cfg["eyes"]
         ex, ey = face_point(eyes_cfg["anchor_x"], eyes_cfg["anchor_y"])
         sprites.append(sprite("eyes", assets.eyes_closed,
@@ -655,17 +834,74 @@ def compose_frame(
     """CPU 后端：按 plan_frame 的方案用 Pillow 合成一帧（RGBA）。"""
     canvas_cfg = cfg["canvas"]
     bg, sprites = plan_frame(assets, cfg, timeline, t, blinks)
-    frame = Image.new("RGBA", (canvas_cfg["width"], canvas_cfg["height"]),
-                      bg or (0, 0, 0, 0))
+    size = (canvas_cfg["width"], canvas_cfg["height"])
+    _, heat_k = _heat_state(cfg, timeline, t)
+    if heat_k <= 0.002:
+        frame = Image.new("RGBA", size, bg or (0, 0, 0, 0))
+        for key, img, px, py, w, h, flip in sprites:
+            spr = assets.resized_px(key, img, w, h, flip)
+            frame.alpha_composite(spr, (int(round(px - w / 2)), int(round(py - h / 2))))
+        return frame
+    # 红温：人物单独一层 → 染色 → 贴背景（背景不跟着泛红）
+    layer = Image.new("RGBA", size, (0, 0, 0, 0))
     for key, img, px, py, w, h, flip in sprites:
         spr = assets.resized_px(key, img, w, h, flip)
-        frame.alpha_composite(spr, (int(round(px - w / 2)), int(round(py - h / 2))))
+        layer.alpha_composite(spr, (int(round(px - w / 2)), int(round(py - h / 2))))
+    heat_cfg = cfg["character"].get("heat") or {}
+    color = tuple(heat_cfg.get("color") or (255, 48, 32))
+    layer = tint_rgba(layer, heat_k, color)
+    frame = Image.new("RGBA", size, bg or (0, 0, 0, 0))
+    frame.alpha_composite(layer)
     return frame
 
 
 # ============================================================================
 # 渲染主流程
 # ============================================================================
+
+
+def estimate_output_bytes(cfg: dict, duration: float, ext: str,
+                          mov_codec: str = "prores") -> float:
+    """粗估输出体积（字节），用于开渲前检查磁盘空间。
+
+    经验系数（每像素每帧字节数）：ProRes 4444 ≈ 1.2、qtrle ≈ 0.8、
+    H.264/webm ≈ 0.15。只求量级正确，偏保守。
+    """
+    w = cfg["canvas"]["width"]
+    h = cfg["canvas"]["height"]
+    fps = cfg.get("fps", 30)
+    frames = max(1.0, duration * fps)
+    if ext == ".mov":
+        per_px = 1.2 if mov_codec != "qtrle" else 0.8
+    else:
+        per_px = 0.15
+    return w * h * frames * per_px
+
+
+def check_disk_space(output_path: str | Path, need_bytes: float) -> str | None:
+    """输出盘剩余空间不足时返回提示文本（含建议），够则返回 None。"""
+    import shutil
+
+    p = Path(output_path).resolve()
+    probe = p.parent
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        free = shutil.disk_usage(str(probe)).free
+    except Exception:
+        return None
+    # 留 800MB 余量给临时文件与系统
+    if free >= need_bytes + 800 * 1024 * 1024:
+        return None
+    gb = lambda n: n / (1024 ** 3)
+    return (
+        f"磁盘空间不足：输出盘 {probe.drive} 剩余 {gb(free):.2f} GB，"
+        f"本次预计需要约 {gb(need_bytes):.1f} GB。\n"
+        f"解决办法（任选）：\n"
+        f"  1) 把输出路径改到空间更大的磁盘；\n"
+        f"  2) 改用「透明 MOV·RLE」（体积约为 ProRes 的 1/3~1/5）；\n"
+        f"  3) 改用 MP4（体积最小，但不带透明通道）；\n"
+        f"  4) 清理磁盘后重试。")
 
 
 def render(
@@ -760,6 +996,12 @@ def render(
             f"不支持的输出格式: {ext}（可选 .mp4 / .webm / .mov / .gif / 帧序列目录）")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    # 开渲前检查输出盘剩余空间（避免渲到一半 ffmpeg 报 No space left）
+    _codec = (cfg.get("video") or {}).get("mov_codec", "prores")
+    _need = estimate_output_bytes(cfg, duration, ext, _codec)
+    _warn = check_disk_space(output_path, _need)
+    if _warn:
+        raise RuntimeError(_warn)
     W = cfg["canvas"]["width"]
     H = cfg["canvas"]["height"]
     exe = get_ffmpeg_exe()

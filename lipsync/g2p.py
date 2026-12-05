@@ -328,8 +328,43 @@ def _en_phonemes_to_morae(phonemes: list[str]) -> list[Mora]:
     return morae
 
 
+def _en_dict_morae(word: str) -> list[Mora] | None:
+    """只在英文词典（cmudict）确实收录时才返回，用于挡住日文罗马音误吞英文词。
+
+    长度 ≥ 4 才认：3 字母以内（te/ka/kyo/wo）优先按拼音或日文罗马音解释，
+    否则 "kyo" 会被词典当成英文音节读成 OU，和日文的 O 不一致。
+    """
+    if len(word) < 4:
+        return None
+    try:
+        import cmudict
+
+        global _CMUDICT
+        if _CMUDICT is None:
+            _CMUDICT = cmudict.dict()
+        phonemes = _CMUDICT.get(word.lower()) or _CMUDICT.get(word.upper())
+        if phonemes:
+            return _en_phonemes_to_morae(phonemes[0])
+    except Exception:
+        return None
+    return None
+
+
+def _ja_romaji_morae(word: str) -> list[Mora] | None:
+    """日文罗马音 → Mora（"tte" "kka" "kyo" "ka-"）。
+
+    促音在单音符里丢弃（`tte` 实际就是唱 te），长音符只作延长。
+    无法完整识别时返回 None，交给英文兜底。
+    """
+    from .romaji import romaji_to_kana
+
+    kana = romaji_to_kana(word, keep_sokuon=False)
+    if not kana:
+        return None
+    return text_to_morae(kana, "ja")
+
+
 def _en_word(word: str) -> list[Mora]:
-    """英文单词 / 音节块 → Mora 列表。"""
     # Vocaloid 英文 MIDI 可能直接给 ARPAbet 音素记号
     if _ARPABET_TOKEN.match(word):
         base = word[:-1] if word[-1].isdigit() else word
@@ -596,10 +631,30 @@ def text_to_morae(text: str, language: str = "auto") -> list[Mora]:
         return morae or [Mora(coda="nasal")]
 
     if language == "en":
-        # 一个 token 内可能含空格（少见），按词处理后拼接；
-        # 能切成拼音音节的（如 "shi"、"jiu"）按中文罗马音处理
+        # 一个 token 内可能含空格（少见），按词处理后拼接。判定顺序：
+        # 1) 合法拼音音节 → 中文罗马音（"shi"/"jiu"）
+        # 2) 英文词典收录 → 英文（"hello"/"time"，避免被日文罗马音误吞）
+        # 3) 像日文罗马音 → 转假名（"tte"/"kka"/"kyo"/"ka-"）
+        # 4) 英文兜底启发式
         for word in re.findall(r"[A-Za-z']+", text) or [text]:
-            morae.extend(_romanized_zh_morae(word) or _en_word(word))
+            # 纯 n（n / nn / nnn）在日文罗马音里是拨音 ん，口型闭口；
+            # 不能被拼音表当成 "n"+"n" 两个零声母音节（会误出 E）
+            if re.fullmatch(r"[nN]+", word):
+                morae.append(Mora())
+                continue
+            # n + 辅音（nna / nte / nka）也是日文拨音开头，交给罗马音解析；
+            # n + 元音（na / ni / ne）拼音与日文结果一致，走下面任一分支都行
+            if (len(word) >= 2 and word[0] in "nN"
+                    and word[1].lower() not in "aiueoy"):
+                ja = _ja_romaji_morae(word)
+                if ja:
+                    morae.extend(ja)
+                    continue
+            morae.extend(
+                _romanized_zh_morae(word)
+                or _en_dict_morae(word)
+                or _ja_romaji_morae(word)
+                or _en_word(word))
         return morae or [Mora(vowels=["E"])]
 
     raise ValueError(f"不支持的语言代码: {language}（可选 auto/zh/ja/en）")

@@ -22,3 +22,22 @@ demo/_test_*/
 demo/_diff_*.png
 demo/_cpu_*.png
 demo/_gpu_*.png
+
+# 示例/测试素材：本项目不附带任何立绘、音频、乐谱，避免示例图混进工程
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.wav
+*.mp3
+*.mid
+*.midi
+*.ust
+*.srt
+*.lrc
+!docs/**/*.png
+
+# 打包产物
+dist/
+build/
+*.spec

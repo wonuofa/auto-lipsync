@@ -19,7 +19,8 @@ from pathlib import Path
 
 from PIL import Image
 
-from .renderer import Assets, _blink_windows, get_ffmpeg_exe, plan_frame, subprocess_quiet_kwargs
+from .renderer import (Assets, _blink_windows, _heat_state, get_ffmpeg_exe,
+                       plan_frame, subprocess_quiet_kwargs)
 from .timeline import Timeline
 
 _VERT = """
@@ -40,10 +41,14 @@ void main() {
 _FRAG = """
 #version 330
 uniform sampler2D u_tex;
+uniform vec4 u_tint;     // rgb = 染色目标色，a = 强度 0~1（红温用）
 in vec2 v_uv;
 out vec4 f_color;
 void main() {
-    f_color = texture(u_tex, v_uv);
+    vec4 c = texture(u_tex, v_uv);
+    // 只改 RGB、不动 alpha：透明区域不会把颜色染到背景上
+    c.rgb = mix(c.rgb, u_tint.rgb, u_tint.a);
+    f_color = c;
 }
 """
 
@@ -92,13 +97,18 @@ class GpuComposer:
             self._tex_cache[key] = tex
         return tex
 
-    def draw(self, bg, sprites) -> bytes:
-        """按合成方案画一帧，返回 RGBA 字节（已翻转为顶向下）。"""
+    def draw(self, bg, sprites, tint: tuple[float, float, float, float] | None = None) -> bytes:
+        """按合成方案画一帧，返回 RGBA 字节（已翻转为顶向下）。
+
+        tint=(r, g, b, k)：红温染色，r/g/b 为 0~1，k 为 0~1 强度。
+        """
         self.fbo.use()
         if bg:
             self.ctx.clear(bg[0] / 255, bg[1] / 255, bg[2] / 255, bg[3] / 255)
         else:
             self.ctx.clear(0.0, 0.0, 0.0, 0.0)
+        t = tint or (1.0, 0.18, 0.12, 0.0)
+        self.prog["u_tint"] = (t[0], t[1], t[2], t[3])
         W2, H2 = self.W, self.H
         for key, img, px, py, w, h, flip in sprites:
             tex = self._texture(key, img)
@@ -148,6 +158,12 @@ def render_gpu(
     """GPU 合成 + 显卡硬编渲染 MP4。失败抛异常，由调用方回退 CPU。"""
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    # 开渲前检查输出盘剩余空间
+    from .renderer import check_disk_space, estimate_output_bytes
+    _need = estimate_output_bytes(cfg, duration, output_path.suffix, "prores")
+    _warn = check_disk_space(output_path, _need)
+    if _warn:
+        raise RuntimeError(_warn)
 
     W = cfg["canvas"]["width"]
     H = cfg["canvas"]["height"]
@@ -197,8 +213,19 @@ def render_gpu(
         rc = 1
         try:
             for i in range(total_frames):
-                bg, sprites = plan_frame(assets, cfg, timeline, i / fps, blinks)
-                data = composer.draw(bg, sprites)
+                t_now = i / fps
+                bg, sprites = plan_frame(assets, cfg, timeline, t_now, blinks)
+                # 用预缩放后的小图上传纹理：省显存，也避免每帧从原图采样
+                sprites = [(k, assets._prepared(img), px, py, w, h, fl)
+                           for k, img, px, py, w, h, fl in sprites]
+                # 红温染色：强度交给 shader，RGB 与 CPU 端保持一致
+                _, heat_k = _heat_state(cfg, timeline, t_now)
+                tint = None
+                if heat_k > 0.002:
+                    hc = tuple((cfg["character"].get("heat") or {}).get("color")
+                               or (255, 48, 32))
+                    tint = (hc[0] / 255.0, hc[1] / 255.0, hc[2] / 255.0, heat_k)
+                data = composer.draw(bg, sprites, tint)
                 # fbo.read 读出的是底向上图像，翻转为顶向下（纯内存拷贝，开销可忽略）
                 img = Image.frombytes("RGBA", (W, H), data).transpose(
                     Image.FLIP_TOP_BOTTOM)

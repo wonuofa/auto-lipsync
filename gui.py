@@ -37,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -68,6 +69,9 @@ SWAP_SHAPE_TAGS = ["a", "i", "u", "e", "o", "f", "th", "l"]
 AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 
+# 红温模块总开关：False = 界面不显示、渲染强制关闭（代码保留，改回 True 即可恢复）
+ENABLE_HEAT_FEATURE = False
+
 # 输出格式选项（下拉显示名 → (扩展名, MOV 编码器)）
 FORMAT_OPTIONS = {
     "MP4 视频 (.mp4)": (".mp4", None),
@@ -84,27 +88,55 @@ FORMAT_OPTIONS = {
 
 
 def detect_mouth_folder(folder: Path) -> dict[str, str]:
-    """在文件夹里找 6 个口型，返回 {标准口型名: 路径}。"""
-    found = {}
-    for shape in SHAPE_FILES:
-        for ext in (".png", ".jpg", ".jpeg", ".webp"):
-            p = folder / (shape + ext)
-            if p.exists():
-                key = "closed" if shape == "closed" else shape.upper()
-                found[key] = str(p)
-                break
+    """在文件夹里找口型，返回 {口型名: 路径}。
+
+    支持变体：a.png 为主口型，a2.png / a3.png 为同元音的变体（自动轮换用）。
+    """
+    groups: dict[str, dict[int, str]] = {}
+    try:
+        files = list(folder.iterdir())
+    except OSError:
+        return {}
+    for p in files:
+        if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
+            continue
+        m = re.match(r"^(a|i|u|e|o|closed)(\d*)$", p.stem, re.IGNORECASE)
+        if not m:
+            continue
+        base = m.group(1).lower()
+        num = int(m.group(2)) if m.group(2) else 1
+        groups.setdefault(base, {}).setdefault(num, str(p))
+
+    found: dict[str, str] = {}
+    for base, nums in groups.items():
+        head = "closed" if base == "closed" else base.upper()
+        for n in sorted(nums):
+            found[head if n == 1 else f"{head}{n}"] = nums[n]
     return found
 
 
 def detect_swap_variants(folder: Path, stem: str = "character") -> dict[str, str]:
-    """整图切换模式：找 character_a.png / character_i.png ... 完整立绘。"""
+    """整图切换模式：找 character_a.png / character_a2.png ... 完整立绘。
+
+    character_a.png 是主口型，character_a2.png / a3.png 是该元音的变体。
+    """
     found = {}
-    for tag in SWAP_SHAPE_TAGS:
-        for ext in (".png", ".jpg", ".jpeg", ".webp"):
-            p = folder / f"{stem}_{tag}{ext}"
-            if p.exists():
-                found[tag.upper()] = str(p)  # th -> TH
-                break
+    try:
+        files = list(folder.iterdir())
+    except OSError:
+        return found
+    pat = re.compile(rf"^{re.escape(stem)}_([a-z]+)(\d*)$", re.IGNORECASE)
+    for p in files:
+        if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
+            continue
+        m = pat.match(p.stem)
+        if not m:
+            continue
+        tag, num = m.group(1).lower(), m.group(2)
+        if tag not in SWAP_SHAPE_TAGS:
+            continue
+        key = tag.upper() if num in ("", "1") else f"{tag.upper()}{num}"
+        found.setdefault(key, str(p))
     return found
 
 
@@ -113,8 +145,8 @@ def detect_swap_variants(folder: Path, stem: str = "character") -> dict[str, str
 # ----------------------------------------------------------------------------
 
 _EYE_TAG_RE = re.compile(r"(睁眼|闭眼)")
-_MOUTH_CLOSED_RE = re.compile(r"闭嘴")
-_MOUTH_OPEN_RE = re.compile(r"张嘴\s*(th|f|l|[aiueo])?", re.IGNORECASE)
+_MOUTH_CLOSED_RE = re.compile(r"闭嘴\s*(\d*)")
+_MOUTH_OPEN_RE = re.compile(r"张嘴\s*(th|f|l|[aiueo])?(\d*)", re.IGNORECASE)
 _OPEN_TAG_SHAPE = {
     "a": "A", "i": "I", "u": "U", "e": "E", "o": "O",
     "f": "F", "l": "L", "th": "TH",
@@ -125,7 +157,8 @@ def parse_image_tags(stem: str) -> tuple[str | None, str | None, str]:
     """从文件名提取（眼睛状态, 口型, 角色分组键）。
 
     眼睛：open（睁眼）/ closed（闭眼）/ None；
-    口型：A/I/U/E/O/F/L/TH/closed / "OPEN"（裸张嘴，元音通用）/ None。
+    口型：A/I/U/E/O/F/L/TH/closed / "OPEN"（裸张嘴，元音通用）/ None；
+          带数字后缀表示同元音变体，如 "teto睁眼张嘴a2" → "A2"。
     """
     eye = None
     m = _EYE_TAG_RE.search(stem)
@@ -139,7 +172,12 @@ def parse_image_tags(stem: str) -> tuple[str | None, str | None, str]:
         mo = _MOUTH_OPEN_RE.search(stem)
         if mo:
             tag = (mo.group(1) or "").lower()
-            mouth = _OPEN_TAG_SHAPE.get(tag, "OPEN")
+            num = (mo.group(2) or "").strip()
+            base = _OPEN_TAG_SHAPE.get(tag, "OPEN")
+            if num and num != "1" and base != "OPEN":
+                mouth = f"{base}{num}"   # 同元音变体：A2 / I2 ...
+            else:
+                mouth = base
 
     # 分组键：去掉眼/嘴标签后剩下的部分（如 "miku"、"重音teto"）
     key = _EYE_TAG_RE.sub("", stem)
@@ -502,15 +540,15 @@ class CustomShapesDialog(tk.Toplevel):
 
 
 def _num(value, default, cast=float, lo=None, hi=None):
-    """安全读取界面数值：非法或越界时回退默认值。"""
+    """安全读取界面数值：非法回退默认值；越界夹到边界（而不是悄悄改回默认）。"""
     try:
         x = cast(value)
     except (TypeError, ValueError):
         return default
     if lo is not None and x < lo:
-        return default
+        x = lo
     if hi is not None and x > hi:
-        return default
+        x = hi
     return x
 
 
@@ -569,6 +607,26 @@ def apply_advanced(cfg: dict, adv: dict, factor: float) -> None:
     sp["enabled"] = bool(adv.get("spin_enabled", False))
     sp["period"] = _num(adv.get("spin_period"), 3.0, float, 0.01, 1000.0)
 
+    vv = cfg["timing"].setdefault("vowel_variant", {})
+    vv["enabled"] = bool(adv.get("vowel_variant", False))
+    vv["min_duration"] = _num(adv.get("variant_min_dur"), 0.8, float, 0.2, 5.0)
+    vv["switch_at"] = _num(adv.get("variant_switch_at"), 60.0, float, 20, 90) / 100.0
+
+    # ---- 红温：连续发声 → 横向拉伸 + 变红 + Q 弹回弹 ----
+    ht = cfg["character"].setdefault("heat", {})
+    ht["enabled"] = bool(ENABLE_HEAT_FEATURE and adv.get("heat_enabled", False))
+    ht["min_duration"] = _num(adv.get("heat_min_dur"), 6.0, float, 0.5, 120.0)
+    ht["gap"] = _num(adv.get("heat_gap"), 0.5, float, 0.0, 3.0)
+    ht["lead"] = _num(adv.get("heat_lead"), 2.0, float, 0.1, 15.0)
+    ht["hold"] = _num(adv.get("heat_hold"), 0.2, float, 0.0, 10.0)
+    ht["stretch"] = _num(adv.get("heat_stretch"), 25.0, float, 0, 200) / 100.0
+    ht["color_max"] = _num(adv.get("heat_color_max"), 70.0, float, 0, 100) / 100.0
+    ht["release"] = _num(adv.get("heat_release"), 0.6, float, 0.1, 5.0)
+    ht["overshoot"] = _num(adv.get("heat_overshoot"), 35.0, float, 0, 100) / 100.0
+    for _k in ("breath", "bounce", "spin", "keyframe", "pulse"):
+        # 呼吸默认让位，其余默认照常叠加
+        ht[f"stack_{_k}"] = bool(adv.get(f"heat_stack_{_k}", _k != "breath"))
+
     kf = cfg["character"].setdefault("keyframe", {})
     kf["enabled"] = bool(adv.get("kf_enabled", False))
     kf["period"] = _num(adv.get("kf_period"), 2.0, float, 0.5, 10.0)
@@ -610,6 +668,9 @@ def apply_advanced(cfg: dict, adv: dict, factor: float) -> None:
 
     # ---- 视频编码器选项 ----
     cfg.setdefault("video", {})["mov_codec"] = adv.get("mov_codec") or "prores"
+    # 渲染质量：fast（预缩放小图 + BILINEAR，快一个数量级）/ high（旧行为）
+    cfg["video"]["render_quality"] = (
+        "high" if str(adv.get("render_quality", "")).startswith("高质量") else "fast")
 
 
 def build_config(spec: dict, anchor: tuple[float, float], language: str) -> dict:
@@ -654,7 +715,12 @@ def build_config(spec: dict, anchor: tuple[float, float], language: str) -> dict
         if name and Path(path).exists():
             cfg["mouth"]["shapes"][name] = path
 
-    if spec.get("eyes"):
+    # 睁眼贴图只在需要时生效：
+    # swap 模式如果已经有「闭眼立绘」（closed_eye_shapes），眨眼由整图切换完成，
+    # 再叠一张闭眼贴图就会出现两张眼睛（多出来的"鬼眼"）。
+    use_eye_overlay = bool(spec.get("eyes")) and not (
+        mode == "swap" and spec.get("closed_eye_shapes"))
+    if use_eye_overlay:
         cfg["eyes"]["closed_path"] = spec["eyes"]
         cfg["eyes"]["scale"] = factor
 
@@ -1067,6 +1133,11 @@ PRESET_KEYS = [
     "spin_enabled", "spin_period",
     "kf_enabled", "kf_period", "kf_ease", "kf_amp",
     "pulse_enabled", "pulse_target", "pulse_gain", "pulse_smooth",
+    "vowel_variant", "variant_min_dur", "variant_switch_at",
+    "heat_enabled", "heat_min_dur", "heat_gap", "heat_lead", "heat_hold",
+    "heat_stretch", "heat_color_max", "heat_release", "heat_overshoot",
+    "heat_stack_breath", "heat_stack_bounce", "heat_stack_spin",
+    "heat_stack_kf", "heat_stack_pulse",
     "blink_min", "blink_max", "blink_dur", "blink_random",
 ]
 
@@ -1243,6 +1314,25 @@ class App:
             "blink_max": tk.StringVar(value="4.6"),
             "blink_dur": tk.StringVar(value="0.12"),
             "blink_random": tk.BooleanVar(value=True),
+            "ask_overwrite": tk.BooleanVar(value=True),
+            "vowel_variant": tk.BooleanVar(value=False),
+            "variant_min_dur": tk.StringVar(value="0.8"),
+            "variant_switch_at": tk.StringVar(value="60"),
+            "render_quality": tk.StringVar(value="标准（快，推荐）"),
+            "heat_enabled": tk.BooleanVar(value=False),
+            "heat_min_dur": tk.StringVar(value="6.0"),
+            "heat_gap": tk.StringVar(value="0.5"),
+            "heat_lead": tk.StringVar(value="2.0"),
+            "heat_hold": tk.StringVar(value="0.2"),
+            "heat_stretch": tk.StringVar(value="25"),
+            "heat_color_max": tk.StringVar(value="70"),
+            "heat_release": tk.StringVar(value="0.6"),
+            "heat_overshoot": tk.StringVar(value="35"),
+            "heat_stack_breath": tk.BooleanVar(value=False),
+            "heat_stack_bounce": tk.BooleanVar(value=True),
+            "heat_stack_spin": tk.BooleanVar(value=True),
+            "heat_stack_kf": tk.BooleanVar(value=True),
+            "heat_stack_pulse": tk.BooleanVar(value=True),
             "time_offset": tk.StringVar(value="0"),
             "time_scale": tk.StringVar(value="100"),
             "breath_enabled": tk.BooleanVar(value=True),
@@ -1339,8 +1429,12 @@ class App:
                                 bg="#f4f5f7")
         left_scroll = ttk.Scrollbar(left_wrap, orient="vertical",
                                     command=left_canvas.yview)
-        left_canvas.configure(yscrollcommand=left_scroll.set)
+        left_hscroll = ttk.Scrollbar(left_wrap, orient="horizontal",
+                                     command=left_canvas.xview)
+        left_canvas.configure(yscrollcommand=left_scroll.set,
+                              xscrollcommand=left_hscroll.set)
         left_scroll.pack(side="right", fill="y")
+        left_hscroll.pack(side="bottom", fill="x")
         left_canvas.pack(side="left", fill="both", expand=True)
         left = ttk.Frame(left_canvas)
         left_win = left_canvas.create_window((0, 0), window=left, anchor="nw")
@@ -1349,7 +1443,12 @@ class App:
             left_canvas.configure(scrollregion=left_canvas.bbox("all"))
 
         def _sync_inner_width(e):
-            left_canvas.itemconfigure(left_win, width=e.width)
+            # 内容比视口宽时允许横向滚动（参数变长不会被截断）
+            try:
+                need = max(left.winfo_reqwidth(), e.width)
+            except tk.TclError:
+                need = e.width
+            left_canvas.itemconfigure(left_win, width=need)
 
         left.bind("<Configure>", _sync_scroll_region)
         left_canvas.bind("<Configure>", _sync_inner_width)
@@ -1445,91 +1544,140 @@ class App:
         adv_container = ttk.Frame(left)
 
         # ===== 动画区 =====
-        adv_anim = ttk.LabelFrame(
-            adv_container, text="动画区（呼吸 / 弹跳 / 陀螺转 / 双关键帧 / 音频响应）",
-            padding=(8, 4))
-        adv_rows(adv_anim, [
-            [("breath", "呼吸缩放幅度"), ("breath_period", "呼吸周期(秒)"),
-             ("breath_min_gap", "呼吸最短停顿(秒)")],
+        # ===== 动画区：每种效果一组，参数各自归类 =====
+        def anim_group(title):
+            g = ttk.LabelFrame(adv_container, text=title, padding=(8, 4))
+            return g
+
+        # ① 呼吸
+        g_breath = anim_group("动画 · 呼吸")
+        ttk.Checkbutton(
+            g_breath, text="启用呼吸（轻微缩放）",
+            variable=self.adv_vars["breath_enabled"]).pack(anchor="w", padx=6)
+        ttk.Checkbutton(
+            g_breath, text="呼吸时双脚固定（脚不动）",
+            variable=self.adv_vars["breath_ground"]).pack(anchor="w", padx=6)
+        adv_rows(g_breath, [[
+            ("breath", "呼吸缩放幅度"), ("breath_period", "呼吸周期(秒)"),
+            ("breath_min_gap", "呼吸最短停顿(秒)")]])
+        self.breath_suggest_var = tk.StringVar(value="")
+        self.breath_suggest_lbl = tk.Label(
+            g_breath, textvariable=self.breath_suggest_var,
+            foreground=FLAT["accent"], cursor="hand2",
+            font=("Microsoft YaHei UI", 9))
+        self.breath_suggest_lbl.pack(anchor="w", padx=6, pady=(2, 0))
+        self.breath_suggest_lbl.bind(
+            "<Button-1>", lambda e: self._apply_suggestion("breath_min_gap"))
+
+        # ② 说话弹跳
+        g_bounce = anim_group("动画 · 说话弹跳")
+        ttk.Checkbutton(
+            g_bounce, text="启用说话弹跳（发音时立绘 Q 弹）",
+            variable=self.adv_vars["bounce_enabled"]).pack(anchor="w", padx=6)
+        row_b = ttk.Frame(g_bounce)
+        row_b.pack(fill="x")
+        ttk.Label(row_b, text="模式：").pack(side="left", padx=(6, 0))
+        ttk.Combobox(
+            row_b, textvariable=self.adv_vars["bounce_mode"], state="readonly",
+            width=10, values=["有音符时弹跳", "持续弹跳"]).pack(side="left")
+        ttk.Checkbutton(
+            row_b, text="弹跳时双脚固定（转为拉伸）",
+            variable=self.adv_vars["bounce_ground"]).pack(side="left", padx=12)
+        adv_rows(g_bounce, [
             [("bounce_amp", "弹跳幅度(像素)"), ("bounce_freq", "弹跳频率(Hz)"),
              ("bounce_decay", "长句收敛(0=全程弹)")],
             [("bounce_squash", "纵向挤压幅度"),
              ("bounce_squash_h", "横向挤压幅度(0=不动,负值同相)")],
             [("bounce_lead", "预弹跳提前量(秒)"), ("bounce_release", "弹跳余振(秒)"),
              ("bounce_bridge", "弹跳连贯间隙(秒)"), ("bounce_attack", "弹跳渐入(秒)")],
-            [("spin_period", "陀螺转周期(秒)")],
-            [("kf_period", "关键帧周期(秒)"), ("kf_amp", "关键帧幅度(%)")],
-            [("pulse_gain", "音频响应增益(%)"), ("pulse_smooth", "平滑窗(毫秒)")],
         ])
-        tgl = ttk.Frame(adv_anim)
-        tgl.pack(fill="x", pady=(3, 0))
-        ttk.Checkbutton(
-            tgl, text="启用呼吸（轻微缩放）",
-            variable=self.adv_vars["breath_enabled"]).pack(side="left", padx=6)
-        ttk.Checkbutton(
-            tgl, text="呼吸时双脚固定（脚不动）",
-            variable=self.adv_vars["breath_ground"]).pack(side="left", padx=6)
-        tgl2 = ttk.Frame(adv_anim)
-        tgl2.pack(fill="x")
-        ttk.Checkbutton(
-            tgl2, text="启用说话弹跳（发音时立绘 Q 弹）",
-            variable=self.adv_vars["bounce_enabled"]).pack(side="left", padx=6)
-        ttk.Label(tgl2, text="模式：").pack(side="left")
-        ttk.Combobox(
-            tgl2, textvariable=self.adv_vars["bounce_mode"],
-            state="readonly", width=10,
-            values=["有音符时弹跳", "持续弹跳"]).pack(side="left", padx=(0, 6))
-        ttk.Checkbutton(
-            tgl2, text="弹跳时双脚固定（转为拉伸）",
-            variable=self.adv_vars["bounce_ground"]).pack(side="left", padx=6)
-        ttk.Checkbutton(
-            tgl2, text="启用陀螺转（绕垂直轴持续旋转，背面自动镜像）",
-            variable=self.adv_vars["spin_enabled"]).pack(side="left", padx=6)
-        # 双关键帧：开关 + 缓动 + 设帧按钮（拖柄在右侧预览画面上）
-        tgl3 = ttk.Frame(adv_anim)
-        tgl3.pack(fill="x")
-        ttk.Checkbutton(
-            tgl3, text="启用双关键帧动画（在右侧预览画面上拖立绘调姿态）",
-            variable=self.adv_vars["kf_enabled"]).pack(side="left", padx=6)
-        ttk.Label(tgl3, text="缓动：").pack(side="left")
-        ttk.Combobox(
-            tgl3, textvariable=self.adv_vars["kf_ease"], state="readonly",
-            width=11, values=["linear", "ease_in_out", "ease_out"]
-        ).pack(side="left", padx=(0, 6))
-        ttk.Button(tgl3, text="设为A关键帧",
-                   command=lambda: self._set_kf_point("a")).pack(side="left", padx=2)
-        ttk.Button(tgl3, text="设为B关键帧",
-                   command=lambda: self._set_kf_point("b")).pack(side="left", padx=2)
-        ttk.Button(tgl3, text="清除关键帧",
-                   command=self._clear_kf_points).pack(side="left", padx=2)
-        ttk.Checkbutton(
-            adv_anim, text="启用音频响应（音量越大，目标动画越强；需选音频文件）",
-            variable=self.adv_vars["pulse_enabled"]).pack(anchor="w", padx=6)
-        pt = ttk.Frame(adv_anim)
-        pt.pack(fill="x")
-        ttk.Label(pt, text="驱动目标：").pack(side="left", padx=6)
-        ttk.Combobox(
-            pt, textvariable=self.adv_vars["pulse_target"], state="readonly",
-            width=10, values=["弹跳幅度", "旋转速度", "整体缩放"]
-        ).pack(side="left")
-
-        # 参数建议值（加载乐谱后自动测算，点击应用）
         self.freq_suggest_var = tk.StringVar(value="")
         self.freq_suggest_lbl = tk.Label(
-            adv_anim, textvariable=self.freq_suggest_var,
+            g_bounce, textvariable=self.freq_suggest_var,
             foreground=FLAT["accent"], cursor="hand2",
             font=("Microsoft YaHei UI", 9))
         self.freq_suggest_lbl.pack(anchor="w", padx=6, pady=(2, 0))
         self.freq_suggest_lbl.bind(
             "<Button-1>", lambda e: self._apply_suggestion("bounce_freq"))
-        self.breath_suggest_var = tk.StringVar(value="")
-        self.breath_suggest_lbl = tk.Label(
-            adv_anim, textvariable=self.breath_suggest_var,
-            foreground=FLAT["accent"], cursor="hand2",
-            font=("Microsoft YaHei UI", 9))
-        self.breath_suggest_lbl.pack(anchor="w", padx=6)
-        self.breath_suggest_lbl.bind(
-            "<Button-1>", lambda e: self._apply_suggestion("breath_min_gap"))
+
+        # ③ 陀螺转
+        g_spin = anim_group("动画 · 陀螺转")
+        ttk.Checkbutton(
+            g_spin, text="启用陀螺转（绕垂直轴持续旋转，背面自动镜像）",
+            variable=self.adv_vars["spin_enabled"]).pack(anchor="w", padx=6)
+        adv_rows(g_spin, [[("spin_period", "陀螺转周期(秒)")]])
+
+        # ④ 双关键帧
+        g_kf = anim_group("动画 · 双关键帧")
+        ttk.Checkbutton(
+            g_kf, text="启用双关键帧动画（在右侧预览画面上拖立绘调姿态）",
+            variable=self.adv_vars["kf_enabled"]).pack(anchor="w", padx=6)
+        row_kf = ttk.Frame(g_kf)
+        row_kf.pack(fill="x")
+        ttk.Label(row_kf, text="缓动：").pack(side="left", padx=(6, 0))
+        ttk.Combobox(
+            row_kf, textvariable=self.adv_vars["kf_ease"], state="readonly",
+            width=11, values=["linear", "ease_in_out", "ease_out"]
+        ).pack(side="left", padx=(3, 8))
+        ttk.Button(row_kf, text="设为A关键帧",
+                   command=lambda: self._set_kf_point("a")).pack(side="left", padx=2)
+        ttk.Button(row_kf, text="设为B关键帧",
+                   command=lambda: self._set_kf_point("b")).pack(side="left", padx=2)
+        ttk.Button(row_kf, text="清除关键帧",
+                   command=self._clear_kf_points).pack(side="left", padx=2)
+        adv_rows(g_kf, [[("kf_period", "关键帧周期(秒)"),
+                         ("kf_amp", "关键帧幅度(%)")]])
+
+        # ⑤ 音频响应
+        g_pulse = anim_group("动画 · 音频响应")
+        ttk.Checkbutton(
+            g_pulse, text="启用音频响应（音量越大，目标动画越强；需选音频文件）",
+            variable=self.adv_vars["pulse_enabled"]).pack(anchor="w", padx=6)
+        row_p = ttk.Frame(g_pulse)
+        row_p.pack(fill="x")
+        ttk.Label(row_p, text="驱动目标：").pack(side="left", padx=(6, 0))
+        ttk.Combobox(
+            row_p, textvariable=self.adv_vars["pulse_target"], state="readonly",
+            width=10, values=["弹跳幅度", "旋转速度", "整体缩放"]
+        ).pack(side="left")
+        adv_rows(g_pulse, [[("pulse_gain", "音频响应增益(%)"),
+                            ("pulse_smooth", "平滑窗(毫秒)")]])
+
+        # ⑥ 红温（连续发声 → 拉伸 + 变红 + Q 弹回弹）—— 默认隐藏
+        g_heat = None
+        if ENABLE_HEAT_FEATURE:
+            g_heat = anim_group("动画 · 红温（连续发声久了会气红并横向拉伸）")
+
+            ttk.Checkbutton(
+                g_heat, text="启用红温",
+                variable=self.adv_vars["heat_enabled"]).pack(anchor="w", padx=6)
+            adv_rows(g_heat, [
+                [("heat_min_dur", "长乐句最短时长(秒)"), ("heat_gap", "间断判定(秒)"),
+                 ("heat_lead", "结尾前多少秒到最红")],
+                [("heat_hold", "最红后保持(秒)"), ("heat_stretch", "最大横向拉伸(%)"),
+                 ("heat_color_max", "红度上限(%)")],
+                [("heat_release", "回弹时长(秒)"), ("heat_overshoot", "回弹过冲(%)")],
+            ])
+            self.heat_hint_var = tk.StringVar(value="")
+            self.heat_hint_lbl = tk.Label(
+                g_heat, textvariable=self.heat_hint_var,
+                foreground=FLAT["accent"], cursor="hand2",
+                font=("Microsoft YaHei UI", 9), justify="left", wraplength=560)
+            self.heat_hint_lbl.pack(anchor="w", padx=6, pady=(2, 0))
+            self.heat_hint_lbl.bind(
+                "<Button-1>", lambda e: self._apply_heat_suggestion())
+            ttk.Label(g_heat,
+                      text="以下勾选=红温期间照常叠加；不勾=红温期间让位（呼吸默认让位，带 0.3 秒淡出）",
+                      foreground=sub, font=("Microsoft YaHei UI", 8)).pack(anchor="w", padx=6)
+            stack_row = ttk.Frame(g_heat)
+            stack_row.pack(fill="x")
+            for key, label in (("heat_stack_breath", "呼吸"),
+                               ("heat_stack_bounce", "弹跳"),
+                               ("heat_stack_spin", "陀螺转"),
+                               ("heat_stack_kf", "关键帧"),
+                               ("heat_stack_pulse", "音频响应")):
+                ttk.Checkbutton(stack_row, text="叠加" + label,
+                                variable=self.adv_vars[key]).pack(side="left", padx=4)
 
         # ===== 口型时序区 =====
         adv_time = ttk.LabelFrame(adv_container, text="口型时序区", padding=(8, 4))
@@ -1540,6 +1688,19 @@ class App:
              ("time_offset", "整体偏移(秒，负=提前)"),
              ("time_scale", "速度倍率(%)")],
         ])
+        # 同元音变化：长音 / 相同元音连读时自动换用同元音的另一张图
+        ttk.Checkbutton(
+            adv_time, text="同元音变化（长音、相同元音连读时自动换口型）",
+            variable=self.adv_vars["vowel_variant"]).pack(anchor="w", padx=6)
+        vv_row = ttk.Frame(adv_time)
+        vv_row.pack(fill="x")
+        adv_entry(vv_row, "variant_min_dur", "长音阈值(秒)", width=5)
+        adv_entry(vv_row, "variant_switch_at", "切换位置(%)", width=4)
+        self.variant_hint_var = tk.StringVar(value="")
+        ttk.Label(adv_time, textvariable=self.variant_hint_var,
+                  foreground=sub, font=("Microsoft YaHei UI", 8),
+                  wraplength=520, justify="left").pack(anchor="w", padx=6,
+                                                       pady=(2, 2))
 
         # ===== 眨眼设置区 =====
         adv_blink = ttk.LabelFrame(adv_container, text="眨眼设置区", padding=(8, 4))
@@ -1577,13 +1738,25 @@ class App:
             rr, textvariable=self.adv_vars["bg_style"],
             state="readonly", width=6,
             values=["深色", "浅色", "透明"],
+        ).pack(side="left", padx=(3, 12))
+        ttk.Label(rr, text="渲染质量：").pack(side="left")
+        ttk.Combobox(
+            rr, textvariable=self.adv_vars["render_quality"], state="readonly",
+            width=18, values=["标准（快，推荐）", "高质量（慢 3 倍以上）"],
         ).pack(side="left", padx=(3, 0))
         ttk.Checkbutton(
             adv_render, text="GPU 渲染（实验性，仅 MP4；失败自动回退 CPU）",
             variable=self.adv_vars["gpu"]).pack(anchor="w", padx=6)
+        ttk.Checkbutton(
+            adv_render, text="输出文件已存在时先询问（关=自动改名，不覆盖）",
+            variable=self.adv_vars["ask_overwrite"]).pack(anchor="w", padx=6)
 
         # 高级参数面板折叠管理（默认收起）
-        for i, p in enumerate((adv_anim, adv_time, adv_blink, adv_render)):
+        panels = [g_breath, g_bounce, g_spin, g_kf, g_pulse]
+        if g_heat is not None:
+            panels.append(g_heat)
+        panels += [adv_time, adv_blink, adv_render]
+        for i, p in enumerate(panels):
             p.pack(fill="x", padx=2, pady=(4 if i == 0 else 2, 0))
         self.adv_panels = [adv_container]
         self._apply_adv_collapse()
@@ -1932,22 +2105,34 @@ class App:
         self._auto_output()
         self._maybe_prepare_embedded()
 
+    def _apply_scanned(self, found: dict):
+        """把扫描结果整体套用到当前工程。
+
+        注意：**没有的素材要清空**，不能因为新文件夹里没有 eyes_closed.png
+        就把上一个项目的闭眼图继续叠在脸上（曾导致"两张闭眼"的残留 bug）。
+        """
+        for k in ("character", "mouth", "midi", "audio", "eyes", "subtitle"):
+            v = found.get(k)
+            self.spec[k] = v
+            if k == "mouth" and found.get("mode") == "swap":
+                continue  # 口型行状态由 _refresh_mouth_status 统一显示
+            self.vars[k].set(Path(v).name if v else "")
+        self.spec["mode"] = found.get("mode", "overlay")
+        self.spec["full_shapes"] = found.get("full_shapes")
+        self.spec["closed_eye_shapes"] = found.get("closed_eye_shapes")
+        # 换项目：旧工程的帧覆盖与自定义口型不再适用，一并清掉
+        self.spec["overrides"] = None
+        self.spec["custom_shapes"] = None
+        if hasattr(self, "custom_shapes_var"):
+            self.custom_shapes_var.set("0 个")
+        self._refresh_mouth_status()
+
     def _pick_project(self):
         folder = filedialog.askdirectory(title="选择项目文件夹")
         if not folder:
             return
         found = scan_project_folder(Path(folder))
-        for k in ("character", "mouth", "midi", "audio", "eyes", "subtitle"):
-            v = found.get(k)
-            if v:
-                self.spec[k] = v
-                if k == "mouth" and found.get("mode") == "swap":
-                    continue  # 口型行状态由 _refresh_mouth_status 统一显示
-                self.vars[k].set(Path(v).name)
-        self.spec["mode"] = found.get("mode", "overlay")
-        self.spec["full_shapes"] = found.get("full_shapes")
-        self.spec["closed_eye_shapes"] = found.get("closed_eye_shapes")
-        self._refresh_mouth_status()
+        self._apply_scanned(found)
         if found.get("mode") == "swap":
             for s, path in sorted((found.get("full_shapes") or {}).items()):
                 self._append_log(f"识别口型 {s}：{Path(path).name}")
@@ -2054,15 +2239,7 @@ class App:
                     self.spec["full_shapes"] = None
                     self._set("mouth", str(p))
                 else:
-                    found = scan_project_folder(p)
-                    for k in ("character", "mouth", "midi", "audio", "eyes", "subtitle"):
-                        v = found.get(k)
-                        if v and not (k == "mouth" and found.get("mode") == "swap"):
-                            self.spec[k] = v
-                            self.vars[k].set(Path(v).name)
-                    self.spec["mode"] = found.get("mode", "overlay")
-                    self.spec["full_shapes"] = found.get("full_shapes")
-                    self._refresh_mouth_status()
+                    self._apply_scanned(scan_project_folder(p))
                 continue
             ext = p.suffix.lower()
             if ext in (".mid", ".midi", ".ust", ".ustx"):
@@ -2084,14 +2261,114 @@ class App:
         self._maybe_prepare_embedded()
 
     def _refresh_mouth_status(self):
+        self._update_variant_hint()
         if self.spec.get("mode") == "swap":
-            n = len(self.spec.get("full_shapes") or {})
+            shapes = list((self.spec.get("full_shapes") or {}))
+            main = sum(1 for k in shapes if not k[-1].isdigit())
+            alts = len(shapes) - main
             extra = "，含闭眼立绘" if self.spec.get("closed_eye_shapes") else ""
-            self.vars["mouth"].set(f"整图切换（{n} 张口型立绘{extra}）")
+            alt_txt = f"，{alts} 张变体" if alts else ""
+            self.vars["mouth"].set(f"整图切换（{main} 张口型立绘{alt_txt}{extra}）")
         elif self.spec["mouth"]:
             shapes = detect_mouth_folder(Path(self.spec["mouth"]))
+            main = sum(1 for k in shapes if not k[-1].isdigit())
+            alts = len(shapes) - main
+            alt_txt = f"，{alts} 张变体" if alts else ""
             self.vars["mouth"].set(
-                f"{Path(self.spec['mouth']).name}/（{len(shapes)}/6 个口型）")
+                f"{Path(self.spec['mouth']).name}/（{main}/6 个口型{alt_txt}）")
+
+    def _update_variant_hint(self):
+        """提示当前素材里有几张同元音变体（有变体才会自动变化）。"""
+        from lipsync.vowel_variant import VOWELS
+        if self.spec.get("mode") == "swap":
+            names = list((self.spec.get("full_shapes") or {}))
+        elif self.spec.get("mouth"):
+            names = list(detect_mouth_folder(Path(self.spec["mouth"])))
+        else:
+            names = []
+        detail = []
+        for v in VOWELS:
+            n = sum(1 for k in names if k.startswith(v) and k != v and k[len(v):].isdigit())
+            if n:
+                detail.append(f"{v}×{n + 1}")
+        if detail:
+            msg = ("检测到同元音变体：" + "、".join(detail)
+                   + "。开启后会在长音/连读处自动轮换；未列出的元音不变化。")
+        else:
+            msg = ("当前素材没有同元音变体图。想要这个效果，请再画一张同元音的图并命名为 "
+                   "character_a2.png（贴嘴模式为 a2.png），a3、a4 依此类推。")
+        try:
+            self.variant_hint_var.set(msg)
+        except Exception:
+            pass
+
+    # ---------------- 输出重名检测 ----------------
+
+    @staticmethod
+    def _file_in_use(p: Path) -> bool:
+        """文件是否被其他程序独占（如剪映正在预览）。只探测，不写入。"""
+        try:
+            with open(p, "r+b"):
+                return False
+        except (PermissionError, OSError):
+            return True
+
+    @staticmethod
+    def _unique_path(p: Path, limit: int = 99) -> Path | None:
+        """依次尝试 xxx (2).ext、(3)…，全部占用返回 None。"""
+        for i in range(2, limit + 1):
+            cand = p.with_name(f"{p.stem} ({i}){p.suffix}")
+            if not cand.exists():
+                return cand
+        return None
+
+    def _resolve_output_conflict(self, out: str) -> str | None:
+        """生成前检查输出路径冲突。返回最终路径；用户取消返回 None。"""
+        p = Path(out)
+        if not p.exists():
+            return out
+
+        # 被占用（剪映预览中等）：直接拦，避免渲到一半写不进去
+        if self._file_in_use(p):
+            messagebox.showerror(
+                "文件被占用",
+                f"{p.name} 正在被其他程序使用（可能是预览窗口或剪辑软件）。\n"
+                f"请先关闭它再点开始。")
+            return None
+
+        st = p.stat()
+        size_mb = st.st_size / 1024 ** 2
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))
+        extra = ""
+        for other in (".mov", ".mp4", ".webm"):
+            alt = p.with_suffix(other)
+            if alt != p and alt.exists():
+                extra = f"\n\n同目录还有另一格式的旧文件：{alt.name}"
+                break
+
+        if not self.adv_vars["ask_overwrite"].get():
+            fixed = self._unique_path(p)
+            if fixed is None:
+                messagebox.showerror("无法自动改名", "同名文件过多，请手动指定输出路径。")
+                return None
+            self._append_log(f"输出文件已存在，自动改名为：{fixed.name}")
+            return str(fixed)
+
+        ans = messagebox.askyesnocancel(
+            "输出文件已存在",
+            f"{p}\n（{size_mb:.1f} MB，{when} 生成）{extra}\n\n"
+            f"【是】覆盖它\n【否】换个名字保存（自动加编号）\n【取消】不生成")
+        if ans is None:
+            return None
+        if ans:
+            self._append_log(f"用户确认覆盖：{p.name}")
+            return out
+        fixed = self._unique_path(p)
+        if fixed is None:
+            messagebox.showerror("无法自动改名", "同名文件过多，请手动指定输出路径。")
+            return None
+        self._append_log(f"另存为：{fixed.name}")
+        return str(fixed)
 
     # ---------------- 开始 / 取消 ----------------
 
@@ -2219,6 +2496,13 @@ class App:
             self.status_var.set("正在生成快速预览...")
         else:
             out = self.output_var.get()
+            # 生成前检查同名文件，避免误覆盖
+            resolved = self._resolve_output_conflict(out)
+            if resolved is None:
+                self.status_var.set("已取消生成（未覆盖任何文件）")
+                return
+            out = resolved
+            self.output_var.set(out)
             self.preview_after = False
             self.status_var.set("正在生成...")
 
@@ -2426,6 +2710,47 @@ class App:
         else:
             self.freq_suggest_var.set("")
             self._suggestions.pop("bounce_freq", None)
+
+        if ENABLE_HEAT_FEATURE:
+            self._update_heat_hint(timeline)
+
+    def _update_heat_hint(self, timeline):
+        """红温诊断：这首歌里识别出几个长乐句、结尾在哪，当前设置能不能触发。"""
+        try:
+            from lipsync.renderer import _heat_segments
+            gap = _num(self.adv_vars["heat_gap"].get(), 0.5, float, 0.0, 3.0)
+            need = _num(self.adv_vars["heat_min_dur"].get(), 6.0, float, 0.5, 120.0)
+            segs = _heat_segments(timeline, gap)
+        except Exception:
+            self.heat_hint_var.set("")
+            self._suggestions.pop("heat_min_dur", None)
+            return
+        if not segs:
+            self.heat_hint_var.set("红温：这首歌没有可识别的发声段")
+            self._suggestions.pop("heat_min_dur", None)
+            return
+        durs = sorted((b - a for a, b in segs), reverse=True)
+        long_segs = [(a, b) for a, b in segs if b - a >= need]
+        if long_segs:
+            ends = "、".join(f"{b:.0f}s" for a, b in long_segs[:5])
+            more = f"（前 5 个）" if len(long_segs) > 5 else ""
+            self.heat_hint_var.set(
+                f"红温：识别到 {len(long_segs)} 个长乐句（≥{need:g} 秒），"
+                f"结尾在 {ends}{more} 附近，就在这些点前升温到最红")
+            self._suggestions.pop("heat_min_dur", None)
+        else:
+            rec = max(1.0, round(durs[0] * 0.6, 0))
+            self._suggestions["heat_min_dur"] = rec
+            self.heat_hint_var.set(
+                f"红温：最长发声段只有 {durs[0]:.0f} 秒，达不到 {need:g} 秒的门槛，"
+                f"一个乐句都识别不出来（点这里把门槛降到 {rec:g} 秒）")
+
+    def _apply_heat_suggestion(self):
+        v = self._suggestions.get("heat_min_dur")
+        if v is not None:
+            self.adv_vars["heat_min_dur"].set(str(v))
+            self._suggestions.pop("heat_min_dur", None)
+            self.heat_hint_var.set(f"已把长乐句门槛改为 {v:g} 秒")
 
     def _apply_suggestion(self, key):
         v = self._suggestions.get(key)

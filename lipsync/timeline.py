@@ -118,4 +118,8 @@ def build_timeline(phrased: list[PhrasedSyllable], total_duration: float, cfg: d
         else:
             merged.append(seg)
 
+    # 同元音变体（长音切分 / 同元音连读）：素材里有 a2.png 这类图才生效
+    from .vowel_variant import apply_variants
+    merged = list(apply_variants(merged, cfg))
+
     return Timeline(intervals=merged, default_shape=timing["default_shape"])
