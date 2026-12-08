@@ -47,11 +47,40 @@ class Assets:
             raise FileNotFoundError(f"找不到人物立绘: {char_path}")
         self.character = Image.open(char_path).convert("RGBA")
 
+        # 贴嘴模式的无嘴闭眼立绘（可选）：眨眼时整张替换，比贴一只眼睛自然
+        self.character_blink = None
+        _bp = cfg["character"].get("blink_path") or ""
+        if _bp and Path(_bp).exists():
+            self.character_blink = Image.open(_bp).convert("RGBA")
+
         self.mouths: dict[str, Image.Image] = {}
+        _mcfg = cfg.get("mouth") or {}
+        _trim = bool(_mcfg.get("trim", True))
         for name, path in cfg["mouth"]["shapes"].items():
             if not Path(path).exists():
                 raise FileNotFoundError(f"找不到口型素材 {name}: {path}")
-            self.mouths[name] = Image.open(path).convert("RGBA")
+            im = Image.open(path).convert("RGBA")
+            if _trim:
+                # 用 alpha 阈值判断内容边界：抗锯齿产生的 alpha=1~8 的像素不算内容
+                _a = im.getchannel("A").point(lambda v: 255 if v > 8 else 0)
+                bb = _a.getbbox()
+                if bb and bb != (0, 0, im.width, im.height):
+                    im = im.crop(bb)
+            self.mouths[name] = im
+        # 旋转：保留未旋转原图，按角度实时旋转（带缓存，拖动时可跟手）
+        self.mouths_raw = dict(self.mouths)
+        self._rot_cache: dict[tuple[str, float], tuple[Image.Image, float]] = {}
+
+        # 参考尺寸：所有嘴型里最大的那条边（归一化用）
+        self.mouth_ref = 1
+        self.mouth_upscale: dict[str, float] = {}
+        if self.mouths:
+            self.mouth_ref = max(max(im.width, im.height)
+                                 for im in self.mouths.values())
+            if _mcfg.get("normalize", True):
+                for _n, _im in self.mouths.items():
+                    self.mouth_upscale[_n] = (self.mouth_ref
+                                              / max(1, max(_im.width, _im.height)))
 
         # 整图切换模式可选的闭眼立绘 {口型: 完整立绘}
         self.closed_eye: dict[str, Image.Image] = {}
@@ -81,6 +110,28 @@ class Assets:
         # 高质量模式保持旧行为：不预缩放 + LANCZOS
         self._resample = Image.LANCZOS if self.high_quality else Image.BILINEAR
         self._pre_cache: dict[int, Image.Image] = {}
+
+    def mouth_for(self, shape: str, rotation: float):
+        """按角度取嘴图，返回 (图, 尺寸补偿)。角度不变时命中缓存，零成本。"""
+        im = self.mouths_raw.get(shape)
+        if im is None:
+            return self.mouths.get(shape), 1.0
+        rot = float(rotation or 0)
+        if abs(rot) <= 0.01:
+            return im, 1.0
+        key = (shape, round(rot, 1))
+        hit = self._rot_cache.get(key)
+        if hit is not None:
+            return hit
+        base = max(im.width, im.height)
+        rim = im.rotate(-rot, expand=True, resample=Image.BICUBIC)  # 顺时针为正
+        after = max(rim.width, rim.height)
+        fix = (base / after) if after else 1.0
+        if len(self._rot_cache) > 60:
+            self._rot_cache.clear()
+        res = (rim, fix)
+        self._rot_cache[key] = res
+        return res
 
     def _prepared(self, img: Image.Image) -> Image.Image:
         """超过画布 1.35 倍的图先缩一次（LANCZOS），之后每帧都从这张图采样。"""
@@ -203,7 +254,8 @@ def _blink_windows(cfg: dict, duration: float) -> list[tuple[float, float]]:
     """
     eyes = cfg.get("eyes", {})
     mouth = cfg.get("mouth", {})
-    have_overlay = bool(eyes.get("closed_path"))
+    have_overlay = bool(eyes.get("closed_path")) or bool(
+        (cfg.get("character") or {}).get("blink_path"))
     have_swap = (
         mouth.get("mode", "overlay") == "swap"
         and bool(mouth.get("closed_eye_shapes"))
@@ -791,29 +843,69 @@ def plan_frame(
         else:
             sprites.append(sprite(bkey, body, sx, sy, cx, cy + dy, spin_flip))
     else:
-        # 贴嘴模式：无嘴基础立绘 + 嘴巴贴图
-        char_img_h = max(1, round(char_h * sy))
+        # 贴嘴模式：无嘴基础立绘（眨眼换成无嘴闭眼立绘）+ 嘴巴零件
+        blink_art = (assets.character_blink is not None
+                     and _is_blinking(blinks, t))
+        body = assets.character_blink if blink_art else assets.character
+        bkey = "charblink" if blink_art else "char"
+        char_img_h = max(1, round(body.height * sy))
         if ground:
-            sprites.append(sprite("char", assets.character, sx, sy, cx,
+            sprites.append(sprite(bkey, body, sx, sy, cx,
                                   bottom + dy - char_img_h / 2, spin_flip))
         else:
-            sprites.append(sprite("char", assets.character, sx, sy, cx, cy + dy,
+            sprites.append(sprite(bkey, body, sx, sy, cx, cy + dy,
                                   spin_flip))
 
-        msx = mouth_cfg.get("scale", 1.0) * sx
-        msy = mouth_cfg.get("scale", 1.0) * sy
-        mx, my = face_point(mouth_cfg["anchor_x"], mouth_cfg["anchor_y"])
+        # 闭嘴状态：如果没有专门的 closed 嘴图，就直接用立绘（无嘴）本身
+        if shape == "closed" and "closed" not in assets.mouths:
+            return bg, sprites
+
+        base_scale = float(mouth_cfg.get("scale", 1.0))
+        stx = float(mouth_cfg.get("stretch_x", 1.0))
+        sty = float(mouth_cfg.get("stretch_y", 1.0))
+        msx = base_scale * stx * sx
+        msy = base_scale * sty * sy
+        if (mouth_cfg.get("normalize", False) and getattr(assets, "mouth_ref", 0)):
+            _img = assets.mouths[shape]
+            _k = assets.mouth_ref / max(1, max(_img.width, _img.height))
+            msx *= _k
+            msy *= _k
+        # 旋转（实时）：取旋转后的图 + 尺寸补偿，保证只转不变大
+        _rot = float(mouth_cfg.get("rotation", 0) or 0)
+        _mimg, _rfix = assets.mouth_for(shape, _rot)
+        if _rfix != 1.0:
+            msx *= _rfix
+            msy *= _rfix
+        # 逐口型缩放（用户自己调）：{"A": 1.2, "closed": 3.0}
+        _per = (mouth_cfg.get("scales") or {}).get(shape)
+        if _per:
+            try:
+                _pv = float(_per)
+                msx *= _pv
+                msy *= _pv
+            except (TypeError, ValueError):
+                pass
+        _drag = mouth_cfg.get("_drag")
+        if _drag:      # 拖动调位置期间：直接跟鼠标，不做动作变换
+            mx, my = float(_drag[0]), float(_drag[1])
+        else:
+            mx, my = face_point(mouth_cfg["anchor_x"], mouth_cfg["anchor_y"])
         offset = mouth_cfg.get("offsets", {}).get(shape, [0, 0])
-        sprites.append(sprite(f"mouth:{shape}", assets.mouths[shape], msx, msy,
+        # 嘴可以单独镜像：和整体转向（spin_flip）叠加时用异或
+        mouth_flip = bool(spin_flip) ^ bool(mouth_cfg.get("mirror", False))
+        # key 带角度：缓存（CPU 缩放 / GPU 纹理）才能区分不同角度
+        _mkey = f"mouth:{shape}" if abs(_rot) <= 0.01 else f"mouth:{shape}@{round(_rot, 1)}"
+        sprites.append(sprite(_mkey, _mimg, msx, msy,
                               mx + offset[0] * sx * xdir, my + offset[1] * sy,
-                              spin_flip))
+                              mouth_flip))
 
     # ---- 眨眼 ----
     # 已有「闭眼立绘」时，眨眼完全由整图切换完成，不能再叠一张闭眼贴图
     # （否则脸上会出现两套眼睛：一套是整图，一套是贴图）
     has_closed_eye_art = bool((cfg.get("mouth") or {}).get("closed_eye_shapes"))
+    has_blink_art = assets.character_blink is not None
     if (assets.eyes_closed is not None and not has_closed_eye_art
-            and _is_blinking(blinks, t)):
+            and not has_blink_art and _is_blinking(blinks, t)):
         eyes_cfg = cfg["eyes"]
         ex, ey = face_point(eyes_cfg["anchor_x"], eyes_cfg["anchor_y"])
         sprites.append(sprite("eyes", assets.eyes_closed,

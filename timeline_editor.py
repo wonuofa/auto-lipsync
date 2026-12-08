@@ -20,8 +20,8 @@ from lipsync.audio_player import AudioPlayer, SilentClock, load_audio_pcm
 from lipsync.renderer import Assets, compose_frame, _blink_windows
 from lipsync.timeline import Timeline
 
-PREVIEW_MAX_W = 480
-PREVIEW_MAX_H = 360
+PREVIEW_MAX_W = 960
+PREVIEW_MAX_H = 760
 UNDO_LIMIT = 100
 
 SHAPES = ["A", "I", "U", "E", "O", "closed"]
@@ -79,6 +79,13 @@ class TimelinePanel(ttk.Frame):
         # 双关键帧：当前拖柄姿态 [dx, dy, sx, sy]（全尺寸画布坐标系）
         self.kf_pose = [0.0, 0.0, 1.0, 1.0]
         self._kf_drag = None
+        self._mouth_pick = False       # 拖动嘴巴模式
+        self._mouth_drag = False
+        self._mouth_sync_id = None     # 滚轮缩放后延迟同步到界面参数
+        self._mouth_rot_drag = None    # 右键拖旋转：(起始x, 起始角度)
+        self._mouth_rect = None        # 当前帧嘴巴包围盒 (cx, cy, w, h)
+        self._mouth_selected = False   # 是否选中嘴巴（显示变换框）
+        self._mouth_op = None          # 当前变换操作
         self._char_rect = None   # 预览坐标 (cx, cy, w, h)，每帧更新
 
         self._build_shell()
@@ -100,6 +107,13 @@ class TimelinePanel(ttk.Frame):
                                 bg="#202024", highlightthickness=0)
         self.canvas.pack(padx=8, pady=(8, 4))
         self.canvas.bind("<Button-1>", self._kf_press)
+        self.canvas.bind("<Escape>", lambda _e: self.end_mouth_pick())
+        self.canvas.bind("<MouseWheel>", self._mouth_wheel)
+        self.canvas.bind("<Button-3>", self._mouth_rot_press)
+        self.canvas.bind("<B3-Motion>", self._mouth_rot_motion)
+        self.canvas.bind("<ButtonRelease-3>", self._mouth_rot_release)
+        self.canvas.bind("<Button-4>", self._mouth_wheel)   # Linux 兼容
+        self.canvas.bind("<Button-5>", self._mouth_wheel)
         self.canvas.bind("<B1-Motion>", self._kf_motion)
         self.canvas.bind("<ButtonRelease-1>", self._kf_release)
         self.canvas.create_text(
@@ -466,10 +480,12 @@ class TimelinePanel(ttk.Frame):
                 t_now = (self.t % self.demo_dur) if self.demo_mode else self.t
                 _, sprites_now = plan_frame(self.assets, self.pcfg, tl_now,
                                             t_now, self.blinks)
+                self._mouth_rect = None
                 for s in sprites_now:
                     if s[0].startswith("swap") or s[0] == "char":
                         self._char_rect = (s[2], s[3], s[4], s[5])
-                        break
+                    elif s[0].startswith("mouth"):
+                        self._mouth_rect = (s[2], s[3], s[4], s[5])
             except Exception:
                 pass
             if not self.pcfg["canvas"].get("background"):
@@ -482,6 +498,7 @@ class TimelinePanel(ttk.Frame):
             self.canvas.create_image(0, 0, anchor="nw",
                                      image=self._photo, tags="f")
             self._draw_kf_handles()
+            self._draw_mouth_box()
             self._update_info()
             self._draw_bar()
         except tk.TclError:
@@ -568,6 +585,301 @@ class TimelinePanel(ttk.Frame):
         return (self.has_project() and not self.demo_mode
                 and bool(self.app.adv_vars["kf_enabled"].get()))
 
+    # ---------------- 拖嘴（贴嘴模式）----------------
+
+    def _mouth_conv(self) -> float:
+        """预览坐标 = 原图坐标 × 该比例。"""
+        try:
+            return self.pcfg["canvas"]["width"] / max(1, self.assets.character.width)
+        except Exception:
+            return 1.0
+
+    def begin_mouth_pick(self) -> bool:
+        """进入"拖动嘴巴"模式；返回 False 表示当前不是贴嘴模式。"""
+        if not (self.has_project() and self.pcfg):
+            return False
+        if (self.pcfg.get("mouth") or {}).get("mode") != "overlay":
+            return False
+        self._mouth_pick = True
+        self._mouth_drag = False
+        f = self._mouth_conv()
+        m = self.pcfg["mouth"]
+        self._mouth_img_x = float(m.get("anchor_x", 0)) / max(f, 1e-6)
+        self._mouth_img_y = float(m.get("anchor_y", 0)) / max(f, 1e-6)
+        try:
+            self.canvas.configure(cursor="crosshair")
+            self.canvas.focus_set()
+        except Exception:
+            pass
+        return True
+
+    def _mouth_wheel(self, e):
+        """拖嘴模式下滚轮缩放嘴巴。"""
+        if not (self._mouth_pick and self.pcfg):
+            return None
+        delta = getattr(e, "delta", 0) or 0
+        if getattr(e, "num", None) == 4:
+            delta = 120
+        elif getattr(e, "num", None) == 5:
+            delta = -120
+        if not delta:
+            return None
+        step = 1.12 if delta > 0 else (1 / 1.12)
+        m = self.pcfg["mouth"]
+        cur = float(m.get("scale", 0.9))
+        m["scale"] = max(0.05, min(5.0, cur * step))
+        self._render_frame()
+        # 停手 0.5 秒后再把数值写回界面参数（避免每次滚轮都触发重建）
+        if self._mouth_sync_id:
+            try:
+                self.after_cancel(self._mouth_sync_id)
+            except Exception:
+                pass
+        self._mouth_sync_id = self.after(500, self._sync_mouth_scale)
+        return "break"
+
+    # ---------------- 嘴巴变换框（点选 + 手柄）----------------
+
+    BOX_COLOR = "#4a9eff"
+    HANDLE_HALF = 5          # 角手柄半边长（画布像素）
+    ROT_GAP = 26             # 旋转手柄离框顶的距离
+
+    def _mouth_geom(self):
+        """返回 (四角坐标, 旋转手柄坐标, (left, top, right, bottom))。"""
+        r = self._mouth_rect
+        if not r:
+            return None
+        cx, cy, w, h = r
+        half_w, half_h = max(w / 2, 14), max(h / 2, 14)
+        left, right = cx - half_w, cx + half_w
+        top, bottom = cy - half_h, cy + half_h
+        corners = {"nw": (left, top), "ne": (right, top),
+                   "sw": (left, bottom), "se": (right, bottom)}
+        return corners, (cx, top - self.ROT_GAP), (left, top, right, bottom)
+
+    def _draw_mouth_box(self):
+        if not self._mouth_selected:
+            return
+        g = self._mouth_geom()
+        if not g:
+            return
+        corners, rot, (l, t, r, b) = g
+        c = self.canvas
+        col = self.BOX_COLOR
+        c.create_rectangle(l, t, r, b, outline=col, dash=(4, 3), width=1,
+                           tags="mouthbox")
+        c.create_line((l + r) / 2, t, rot[0], rot[1], fill=col, width=1,
+                      tags="mouthbox")
+        c.create_oval(rot[0] - 6, rot[1] - 6, rot[0] + 6, rot[1] + 6,
+                      outline=col, fill="#ffffff", width=1.5, tags="mouthbox")
+        k = self.HANDLE_HALF
+        for hx, hy in corners.values():
+            c.create_rectangle(hx - k, hy - k, hx + k, hy + k,
+                               outline=col, fill="#ffffff", width=1,
+                               tags="mouthbox")
+
+    def _mouth_hit(self, x, y):
+        """命中检测：rotate / nw / ne / sw / se / move / outside。"""
+        g = self._mouth_geom()
+        if not g:
+            return None
+        corners, rot, (l, t, r, b) = g
+        if (x - rot[0]) ** 2 + (y - rot[1]) ** 2 <= 121:
+            return "rotate"
+        k = self.HANDLE_HALF + 4
+        for name, (hx, hy) in corners.items():
+            if abs(x - hx) <= k and abs(y - hy) <= k:
+                return name
+        if l - 3 <= x <= r + 3 and t - 3 <= y <= b + 3:
+            return "move"
+        return "outside"
+
+    def _begin_mouth_op(self, kind, e):
+        m = self.pcfg["mouth"]
+        cx, cy = (self._mouth_rect[0], self._mouth_rect[1]) if self._mouth_rect else (0, 0)
+        self._mouth_op = {
+            "kind": kind, "x0": e.x, "y0": e.y,
+            "cx": cx, "cy": cy,
+            "scale0": float(m.get("scale", 0.9) or 0.9),
+            "rot0": float(m.get("rotation", 0) or 0),
+        }
+        cursors = {"rotate": "exchange", "move": "fleur",
+                   "nw": "size_nw_se", "se": "size_nw_se",
+                   "ne": "size_ne_sw", "sw": "size_ne_sw"}
+        try:
+            self.canvas.configure(cursor=cursors.get(kind, "crosshair"))
+        except Exception:
+            pass
+
+    def _mouth_op_motion(self, e):
+        op = self._mouth_op
+        if not op or not self.pcfg:
+            return
+        m = self.pcfg["mouth"]
+        kind = op["kind"]
+        if kind == "move":
+            cw = max(1, self.pcfg["canvas"]["width"])
+            ch = max(1, self.pcfg["canvas"]["height"])
+            nx = max(0.0, min(float(cw), float(e.x)))
+            ny = max(0.0, min(float(ch), float(e.y)))
+            m["_drag"] = (nx, ny)
+        elif kind == "rotate":
+            import math
+            cx, cy = op["cx"], op["cy"]
+            a0 = math.atan2(op["y0"] - cy, op["x0"] - cx)
+            a1 = math.atan2(e.y - cy, e.x - cx)
+            rot = op["rot0"] + math.degrees(a1 - a0)
+            while rot > 180:
+                rot -= 360
+            while rot < -180:
+                rot += 360
+            m["rotation"] = rot
+        else:  # 四角缩放
+            # 直接看"拖了多远"：往外拖变大、往里拖变小（往右下 = 放大）
+            _d = ((e.x - op["x0"]) + (e.y - op["y0"])) / 2.0
+            m["scale"] = max(0.05, min(6.0, op["scale0"] * (1.0 + _d / 200.0)))
+        self._render_frame()
+        app = getattr(self, "app", None)
+        if app is not None and kind != "move":
+            try:
+                if kind == "rotate":
+                    app.status_var.set(f"旋转 {m.get('rotation', 0):+.0f}°")
+                else:
+                    app.status_var.set(f"大小 {m.get('scale', 0) * 100:.0f}%")
+            except Exception:
+                pass
+
+    def _end_mouth_op(self):
+        op = self._mouth_op
+        self._mouth_op = None
+        if not op or not self.pcfg:
+            return
+        m = self.pcfg["mouth"]
+        kind = op["kind"]
+        app = getattr(self, "app", None)
+        if kind == "move":
+            drag = m.pop("_drag", None)
+            if drag:
+                cx = float(self.pcfg["character"]["x"])
+                cy = float(self.pcfg["character"]["y"])
+                sc = float(self.pcfg["character"].get("scale", 1.0) or 1.0)
+                ax = cx + (drag[0] - cx) / sc
+                ay = cy + (drag[1] - cy) / sc
+                m["anchor_x"], m["anchor_y"] = ax, ay
+                f = max(self._mouth_conv(), 1e-6)
+                self._mouth_img_x, self._mouth_img_y = ax / f, ay / f
+        # 参数写回界面并保存位置
+        if app is not None and hasattr(app, "adv_vars"):
+            try:
+                if kind == "rotate":
+                    app.adv_vars["mouth_rotation"].set(f"{m.get('rotation', 0):.1f}")
+                elif kind != "move":
+                    app.adv_vars["mouth_scale"].set(f"{m.get('scale', 0.9):.3f}")
+                if kind == "move" or hasattr(app, "_on_mouth_picked"):
+                    app._on_mouth_picked(getattr(self, "_mouth_img_x", 0.0),
+                                         getattr(self, "_mouth_img_y", 0.0))
+            except Exception:
+                pass
+        self._render_frame()
+        try:
+            self.canvas.configure(cursor="")
+        except Exception:
+            pass
+
+    def select_mouth(self) -> bool:
+        """选中嘴巴，显示变换框（供按钮调用）。"""
+        if not self.has_project():
+            return False
+        self._mouth_selected = True
+        self._render_frame()
+        return True
+
+    def clear_mouth_selection(self):
+        self._mouth_selected = False
+        self._mouth_op = None
+        self._render_frame()
+
+    def _mouth_rot_press(self, e):
+        if not (self._mouth_pick and self.pcfg):
+            return
+        cur = float(self.pcfg["mouth"].get("rotation", 0) or 0)
+        self._mouth_rot_drag = (e.x, cur)
+        try:
+            self.canvas.configure(cursor="sb_h_double_arrow")
+        except Exception:
+            pass
+
+    def _mouth_rot_motion(self, e):
+        if not self._mouth_rot_drag or not self.pcfg:
+            return
+        x0, base = self._mouth_rot_drag
+        # 水平拖动 1 像素 = 0.6 度；按住 Shift 更精细（0.15 度）
+        step = 0.15 if (e.state & 0x0001) else 0.6
+        rot = base + (e.x - x0) * step
+        while rot > 180:
+            rot -= 360
+        while rot < -180:
+            rot += 360
+        self.pcfg["mouth"]["rotation"] = rot
+        self._render_frame()
+        app = getattr(self, "app", None)
+        if app is not None:
+            try:
+                app.status_var.set(
+                    f"嘴部旋转：{rot:+.0f}°（水平拖动调整，按住 Shift 精细）")
+            except Exception:
+                pass
+
+    def _mouth_rot_release(self, _e):
+        if not self._mouth_rot_drag or not self.pcfg:
+            return
+        self._mouth_rot_drag = None
+        try:
+            self.canvas.configure(cursor="crosshair")
+        except Exception:
+            pass
+        app = getattr(self, "app", None)
+        rot = float(self.pcfg["mouth"].get("rotation", 0) or 0)
+        if app is not None and hasattr(app, "adv_vars"):
+            try:
+                app.adv_vars["mouth_rotation"].set(f"{rot:.1f}")
+            except Exception:
+                pass
+
+    def _sync_mouth_scale(self):
+        self._mouth_sync_id = None
+        if not self.pcfg:
+            return
+        app = getattr(self, "app", None)
+        if app is None or not hasattr(app, "adv_vars"):
+            return
+        try:
+            app.adv_vars["mouth_scale"].set(f"{self.pcfg['mouth']['scale']:.3f}")
+            app.status_var.set(
+                f"嘴部大小：{self.pcfg['mouth']['scale'] * 100:.0f}%（滚轮继续调，Esc 退出）")
+        except Exception:
+            pass
+
+    def end_mouth_pick(self):
+        self._mouth_pick = False
+        self._mouth_drag = False
+        try:
+            self.canvas.configure(cursor="")
+        except Exception:
+            pass
+
+    def _mouth_set_to(self, px: float, py: float):
+        if not self.pcfg:
+            return
+        cw = max(1, self.pcfg["canvas"]["width"])
+        ch = max(1, self.pcfg["canvas"]["height"])
+        nx = max(0.0, min(float(cw), float(px)))
+        ny = max(0.0, min(float(ch), float(py)))
+        m = self.pcfg["mouth"]
+        # 拖动期间只记"鼠标位置"，不改 anchor：渲染时跳过动作变换，嘴就贴着鼠标
+        m["_drag"] = (nx, ny)
+        self._render_frame()
+
     def _kf_scale(self) -> float:
         """预览画布像素 → 全尺寸画布像素 的换算系数。"""
         if not (self.cfg and self.pcfg):
@@ -632,11 +944,33 @@ class TimelinePanel(ttk.Frame):
                       fill=col["hint"], font=("Microsoft YaHei UI", 8))
 
     def _kf_press(self, e):
+        # ① 已选中嘴巴：先判断手柄 / 框内 / 框外
+        if self._mouth_selected:
+            hit = self._mouth_hit(e.x, e.y)
+            if hit and hit != "outside":
+                self._begin_mouth_op(hit, e)
+                return
+            self._mouth_selected = False
+            self._render_frame()
+        # ② 点在嘴巴上：选中并直接可拖
+        if self._mouth_rect:
+            mx, my, mw, mh = self._mouth_rect
+            if (abs(e.x - mx) <= max(mw / 2, 8) and abs(e.y - my) <= max(mh / 2, 8)):
+                self._mouth_selected = True
+                self._begin_mouth_op("move", e)
+                self._render_frame()
+                return
+        # ③ 旧的"拖嘴模式"（保留兼容）
+        if self._mouth_pick:
+            self._mouth_drag = True
+            self._mouth_set_to(e.x, e.y)
+            return
         if not self._kf_editing():
             return
         hd = self._kf_handles()
         if not hd:
             return
+
         # 优先命中手柄（14px 半径）；否则落在立绘包围框内也算移动
         best, best_d = None, 14.0
         for k, (x, y) in hd.items():
@@ -655,6 +989,12 @@ class TimelinePanel(ttk.Frame):
         self._kf_apply_override()
 
     def _kf_motion(self, e):
+        if self._mouth_op:
+            self._mouth_op_motion(e)
+            return
+        if self._mouth_pick and self._mouth_drag:
+            self._mouth_set_to(e.x, e.y)
+            return
         if not self._kf_drag:
             return
         mode, x0, y0, base = self._kf_drag
@@ -673,6 +1013,30 @@ class TimelinePanel(ttk.Frame):
         self._render_frame()
 
     def _kf_release(self, _e):
+        if self._mouth_op:
+            self._end_mouth_op()
+            return
+        if self._mouth_pick and self._mouth_drag:
+            self._mouth_drag = False
+            m = self.pcfg.get("mouth") if self.pcfg else None
+            drag = m.pop("_drag", None) if m else None
+            if m and drag:
+                # 画布坐标 → 基准坐标：抵消立绘缩放与位移（动作部分不写入）
+                cx = float(self.pcfg["character"]["x"])
+                cy = float(self.pcfg["character"]["y"])
+                s = float(self.pcfg["character"].get("scale", 1.0) or 1.0)
+                ax = cx + (drag[0] - cx) / s
+                ay = cy + (drag[1] - cy) / s
+                m["anchor_x"], m["anchor_y"] = ax, ay
+                f = max(self._mouth_conv(), 1e-6)
+                self._mouth_img_x = ax / f
+                self._mouth_img_y = ay / f
+                self._render_frame()
+            app = getattr(self, "app", None)
+            if app is not None and hasattr(app, "_on_mouth_picked"):
+                app._on_mouth_picked(getattr(self, "_mouth_img_x", 0.0),
+                                     getattr(self, "_mouth_img_y", 0.0))
+            return
         if not self._kf_drag:
             return
         self._kf_drag = None

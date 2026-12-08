@@ -100,7 +100,12 @@ def detect_mouth_folder(folder: Path) -> dict[str, str]:
     for p in files:
         if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
             continue
-        m = re.match(r"^(a|i|u|e|o|closed)(\d*)$", p.stem, re.IGNORECASE)
+        stem = p.stem.strip()
+        # 中文闭嘴：闭嘴 / 闭口 / 闭
+        if stem in ("闭嘴", "闭口", "闭"):
+            groups.setdefault("closed", {}).setdefault(1, str(p))
+            continue
+        m = re.match(r"^(a|i|u|e|o|closed)(\d*)$", stem, re.IGNORECASE)
         if not m:
             continue
         base = m.group(1).lower()
@@ -233,7 +238,7 @@ def scan_project_folder(folder) -> dict:
     folder = Path(folder)
     spec = {
         "character": None, "mouth": None, "midi": None,
-        "audio": None, "eyes": None, "subtitle": None,
+        "audio": None, "eyes": None, "subtitle": None, "blink": None,
         "mode": "overlay", "full_shapes": None, "closed_eye_shapes": None,
     }
 
@@ -253,6 +258,49 @@ def scan_project_folder(folder) -> dict:
             shapes = detect_mouth_folder(mouth_dir)
             if len(shapes) >= 1:
                 spec["mouth"] = str(mouth_dir)
+        if not spec["mouth"]:
+            # 口型零件直接放在项目根目录也可以（与立绘混放）
+            shapes = detect_mouth_folder(folder)
+            # 至少要有 2 个元音才算，避免把单张散图误认成口型
+            vowels = sum(1 for k in shapes if k in ("A", "I", "U", "E", "O"))
+            if vowels >= 2:
+                spec["mouth"] = str(folder)
+
+    # 贴嘴模式的「无嘴」命名（中文/英文都认）：
+    #   teto无嘴睁眼.png → 基础立绘；teto无嘴闭眼.png → 眨眼立绘
+    #   也接受 nomouth_open / mouthless_blink 这类英文写法
+    if not spec["character"] or not spec.get("blink"):
+        for p in sorted(folder.iterdir()):
+            if not (p.is_file() and p.suffix.lower() in IMAGE_EXTS):
+                continue
+            stem = p.stem
+            low = stem.lower()
+            if not ("无嘴" in stem or "nomouth" in low or "mouthless" in low
+                    or "no_mouth" in low):
+                continue
+            is_closed = ("闭眼" in stem or "blink" in low or "closed" in low
+                         or "close" in low)
+            is_open = ("睁眼" in stem or "open" in low)
+            if is_closed and not spec.get("blink"):
+                spec["blink"] = str(p)
+            elif is_open and not spec["character"]:
+                spec["character"] = str(p)
+            elif not is_open and not is_closed and not spec["character"]:
+                spec["character"] = str(p)      # 只写「无嘴」没写眼态 → 当基础立绘
+
+    # 已经有 mouth/ 目录时：只写「睁眼 / 闭眼」的图也可当无嘴立绘
+    # （嘴零件在 mouth 里，立绘自然不含嘴）
+    if spec.get("mouth") and (not spec["character"] or not spec.get("blink")):
+        for p in sorted(folder.iterdir()):
+            if not (p.is_file() and p.suffix.lower() in IMAGE_EXTS):
+                continue
+            stem = p.stem
+            if "张嘴" in stem or "闭嘴" in stem or "闭嘴" == stem:
+                continue          # 这些是口型图，不是立绘
+            if "睁眼" in stem and not spec["character"]:
+                spec["character"] = str(p)
+            elif "闭眼" in stem and not spec.get("blink"):
+                spec["blink"] = str(p)
 
     # 再兜底：自定义中文命名（miku睁眼张嘴a / 重音teto睁眼张嘴 等）
     if not spec["mouth"]:
@@ -270,6 +318,17 @@ def scan_project_folder(folder) -> dict:
             spec["full_shapes"] = g["full_shapes"]
             spec["closed_eye_shapes"] = g["closed_eye_shapes"]
             spec["mouth"] = str(folder)
+
+    # 贴嘴模式的无嘴闭眼立绘（整张身体图，比单贴一只眼睛自然）
+    for name in ("character_blink", "character_eyesclosed", "character_closed_eyes",
+                 "character_eyeclosed"):
+        for ext in IMAGE_EXTS:
+            cand = folder / f"{name}{ext}"
+            if cand.exists():
+                spec["blink"] = str(cand)
+                break
+        if spec.get("blink"):
+            break
 
     eyes = folder / "eyes_closed.png"
     if eyes.exists():
@@ -647,6 +706,15 @@ def apply_advanced(cfg: dict, adv: dict, factor: float) -> None:
 
     # ---- 口型 ----
     cfg["mouth"]["scale"] = _num(adv.get("mouth_scale"), 0.9, float, 0.1, 5)
+    cfg["mouth"]["stretch_x"] = _num(adv.get("mouth_stretch_x"), 100.0, float, 10, 400) / 100.0
+    cfg["mouth"]["stretch_y"] = _num(adv.get("mouth_stretch_y"), 100.0, float, 10, 400) / 100.0
+    cfg["mouth"]["mirror"] = bool(adv.get("mouth_mirror", False))
+    cfg["mouth"]["rotation"] = _num(adv.get("mouth_rotation"), 0.0, float, -180, 180)
+    try:
+        _sc = json.loads(adv.get("mouth_scales") or "{}")
+        cfg["mouth"]["scales"] = {str(k): float(v) for k, v in _sc.items()} if isinstance(_sc, dict) else {}
+    except Exception:
+        cfg["mouth"]["scales"] = {}
 
     # ---- 眨眼 ----
     cfg["eyes"]["blink_random"] = bool(adv.get("blink_random", True))
@@ -693,6 +761,10 @@ def build_config(spec: dict, anchor: tuple[float, float], language: str) -> dict
 
     mode = spec.get("mode", "overlay")
     cfg["mouth"]["mode"] = mode
+    if isinstance(anchor, dict):     # sidecar 直接传进来时兼容
+        anchor = (anchor["anchor_x"], anchor["anchor_y"])
+    if mode != "swap" and not anchor:      # 没标定过：兜底到画布中心，避免崩溃
+        anchor = (W / 2, H / 2)
     if mode == "swap":
         # 整图切换：closed = 基础立绘，其余为完整口型立绘
         shapes = {"closed": spec["character"]}
@@ -718,6 +790,10 @@ def build_config(spec: dict, anchor: tuple[float, float], language: str) -> dict
     # 睁眼贴图只在需要时生效：
     # swap 模式如果已经有「闭眼立绘」（closed_eye_shapes），眨眼由整图切换完成，
     # 再叠一张闭眼贴图就会出现两张眼睛（多出来的"鬼眼"）。
+    # 贴嘴模式的无嘴闭眼立绘：眨眼时整张替换（比贴一只眼睛自然）
+    if spec.get("blink") and mode != "swap":
+        cfg["character"]["blink_path"] = spec["blink"]
+
     use_eye_overlay = bool(spec.get("eyes")) and not (
         mode == "swap" and spec.get("closed_eye_shapes"))
     if use_eye_overlay:
@@ -1125,7 +1201,8 @@ def _scale_cfg_inplace(cfg: dict, p: float) -> None:
 
 # 预设覆盖的键：动画与口型手感（不含 fps/背景/时间校准/格式等"工程性"参数）
 PRESET_KEYS = [
-    "mouth_scale", "char_scale",
+    "mouth_scale", "mouth_stretch_x", "mouth_stretch_y", "mouth_mirror",
+    "mouth_scales", "mouth_rotation", "char_scale",
     "breath_enabled", "breath", "breath_period", "breath_ground", "breath_min_gap",
     "bounce_enabled", "bounce_amp", "bounce_freq", "bounce_decay", "bounce_squash",
     "bounce_ground", "bounce_lead", "bounce_release", "bounce_bridge", "bounce_attack",
@@ -1275,11 +1352,16 @@ def _apply_flat_style(root) -> None:
 class App:
     def __init__(self, root):
         self.root = root
-        root.title("自动对口型动画生成器")
+        try:
+            _code_mt = time.strftime(
+                "%m-%d %H:%M", time.localtime(Path(__file__).stat().st_mtime))
+        except Exception:
+            _code_mt = ""
+        root.title(f"自动对口型动画生成器  ·  代码 {_code_mt}")
 
         self.spec = {
             "character": None, "mouth": None, "midi": None,
-            "audio": None, "eyes": None, "subtitle": None,
+            "audio": None, "eyes": None, "subtitle": None, "blink": None,
             "mode": "overlay", "full_shapes": None, "closed_eye_shapes": None,
             "custom_shapes": None,
         }
@@ -1300,6 +1382,11 @@ class App:
         self.adv_vars = {
             "fps": tk.StringVar(value="30"),
             "mouth_scale": tk.StringVar(value="0.9"),
+            "mouth_stretch_x": tk.StringVar(value="100"),
+            "mouth_stretch_y": tk.StringVar(value="100"),
+            "mouth_mirror": tk.BooleanVar(value=False),
+            "mouth_scales": tk.StringVar(value="{}"),
+            "mouth_rotation": tk.StringVar(value="0"),
             "char_scale": tk.StringVar(value="0.9"),
             "char_dx": tk.StringVar(value="0"),
             "char_dy": tk.StringVar(value="0"),
@@ -1382,9 +1469,13 @@ class App:
         self._load_settings()
         # 按实际内容确定窗口大小，避免高级参数面板被裁切
         root.update_idletasks()
-        root.geometry(
-            f"{root.winfo_reqwidth()}x{root.winfo_reqheight()}")
-        root.minsize(root.winfo_reqwidth(), root.winfo_reqheight())
+        _sw = root.winfo_screenwidth()
+        _sh = root.winfo_screenheight()
+        _w = min(root.winfo_reqwidth(), int(_sw * 0.92))
+        _h = min(root.winfo_reqheight(), int(_sh * 0.88))
+        root.geometry(f"{_w}x{_h}")
+        # 最小尺寸固定成可用的下限，不跟着内容膨胀（内容由滚动条兜底）
+        root.minsize(min(880, _w), min(560, _h))
         root.resizable(True, True)
         if _DND_AVAILABLE:
             root.drop_target_register(DND_FILES)
@@ -1421,7 +1512,8 @@ class App:
         # ---- 左右分栏：左=素材与参数（可滚动），右=常驻时间轴面板 ----
         pw = tk.PanedWindow(self.root, orient="horizontal", sashwidth=5,
                             bd=0, bg="#e4e6ea")
-        pw.pack(fill="both", expand=True, padx=8)
+        # 注意：这里先不 pack。底部按钮/进度/日志要先占位，
+        # 否则 expand 的分栏会把它们挤成 1px（曾导致"导出按钮按不到"）。
 
         # 左栏滚动容器：窗口变矮/展开高级参数时内容可滚动，不被遮挡
         left_wrap = ttk.Frame(pw)
@@ -1463,12 +1555,53 @@ class App:
                          lambda e: left_canvas.unbind_all("<MouseWheel>"))
 
         right = ttk.Frame(pw, padding=(6, 0, 4, 0))
-        pw.add(left_wrap, minsize=600, stretch="never")
-        pw.add(right, minsize=500, stretch="always")
+        pw.add(left_wrap, minsize=400, stretch="never")
+        pw.add(right, minsize=360, stretch="always")
 
         files = ttk.LabelFrame(left, text="② 选择素材 / 直接把文件拖到窗口上",
                                padding=(8, 4))
         files.pack(fill="x", padx=4)
+
+        # ---- 口型合成方式（明显的两段式切换）----
+        self.mode_var = tk.StringVar(value=self.spec.get("mode", "overlay"))
+        mode_box = ttk.LabelFrame(files, text="口型合成方式（可随时切换）",
+                                   padding=(6, 4))
+        mode_box.pack(fill="x", pady=(0, 6))
+        mode_row = ttk.Frame(mode_box)
+        mode_row.pack(fill="x")
+        ttk.Radiobutton(
+            mode_row, text="① 贴嘴模式（1 张立绘 + 小嘴图，最省素材）",
+            value="overlay", variable=self.mode_var,
+            style="Toolbutton", command=lambda: self._set_mode("overlay")
+        ).pack(side="left", padx=(0, 8))
+        ttk.Radiobutton(
+            mode_row, text="② 整图切换（每个口型一张完整立绘）",
+            value="swap", variable=self.mode_var,
+            style="Toolbutton", command=lambda: self._set_mode("swap")
+        ).pack(side="left")
+        # 贴嘴模式的嘴部微调（只在贴嘴模式有意义）
+        mouth_tune = ttk.Frame(mode_box)
+        mouth_tune.pack(fill="x", pady=(4, 0))
+        ttk.Label(mouth_tune, text="嘴部微调：").pack(side="left")
+        for _k, _lab, _w in (("mouth_scale", "整体", 5),
+                             ("mouth_stretch_x", "宽%", 4),
+                             ("mouth_stretch_y", "高%", 4),
+                             ("mouth_rotation", "旋转°", 4)):
+            ttk.Label(mouth_tune, text=_lab).pack(side="left", padx=(6, 2))
+            ttk.Entry(mouth_tune, textvariable=self.adv_vars[_k],
+                      width=_w).pack(side="left")
+        ttk.Checkbutton(mouth_tune, text="左右镜像",
+                        variable=self.adv_vars["mouth_mirror"]).pack(side="left", padx=6)
+        mouth_ops = ttk.Frame(mode_box)
+        mouth_ops.pack(fill="x", pady=(3, 0))
+        ttk.Button(mouth_ops, text="选中嘴巴（出现变换框）",
+                   command=self._start_mouth_pick).pack(side="left", padx=(6, 0))
+        ttk.Button(mouth_ops, text="逐口型大小...",
+                   command=self._open_mouth_scales).pack(side="left", padx=(6, 0))
+        ttk.Label(mode_box,
+                  text="贴嘴模式下嘴会跟随呼吸/弹跳/转向一起动；镜像用于「嘴画在左脸、要贴到右脸」的情况。",
+                  foreground=sub, font=("Microsoft YaHei UI", 8)
+                  ).pack(anchor="w", pady=(2, 0))
 
         rows = [
             ("character", "人物立绘 character.png", self._pick_character),
@@ -1767,16 +1900,25 @@ class App:
         self.timeline_panel = TimelinePanel(right, self)
         self.timeline_panel.pack(fill="both", expand=True)
 
-        # ---- 底部通栏 ----
-        out_row = ttk.Frame(self.root, padding=(14, 6, 14, 4))
-        out_row.pack(fill="x")
-        ttk.Label(out_row, text="输出文件：").pack(side="left")
-        ttk.Label(out_row, textvariable=self.output_var, width=52, anchor="w",
-                  foreground=accent).pack(side="left")
-        ttk.Button(out_row, text="另存为...", command=self._pick_output).pack(side="right")
+        # ---- 底部通栏：全部 side="bottom"（先 pack 的贴最底）----
+        # 从下往上：日志 → 状态 → 进度 → 按钮 → 输出路径
+        # 最后才 pack 左右分栏，它只吃剩余空间，不会挤掉这些控件
+        self.log_box = tk.Text(
+            self.root, height=5, width=92, state="disabled",
+            font=("Consolas", 9), background="#fbfbfc",
+            foreground="#3a3f45", relief="flat",
+            highlightthickness=1, highlightbackground=FLAT["border"],
+            highlightcolor=FLAT["border"])
+        self.log_box.pack(side="bottom", padx=12, pady=(4, 10), fill="x")
+
+        ttk.Label(self.root, textvariable=self.status_var,
+                  padding=(14, 2)).pack(side="bottom", anchor="w")
+
+        self.progress = ttk.Progressbar(self.root, maximum=1.0, value=0)
+        self.progress.pack(side="bottom", fill="x", padx=12)
 
         action = ttk.Frame(self.root, padding=(14, 0, 14, 6))
-        action.pack(fill="x")
+        action.pack(side="bottom", fill="x")
         self.start_btn = ttk.Button(action, text="③ 开始生成", style="Accent.TButton",
                                     command=lambda: self._start(False))
         self.start_btn.pack(side="left")
@@ -1793,19 +1935,15 @@ class App:
                                     command=lambda: self._start(True))
         self.quick_btn.pack(side="right")
 
-        self.progress = ttk.Progressbar(self.root, maximum=1.0, value=0)
-        self.progress.pack(fill="x", padx=12)
+        out_row = ttk.Frame(self.root, padding=(14, 6, 14, 4))
+        out_row.pack(side="bottom", fill="x")
+        ttk.Label(out_row, text="输出文件：").pack(side="left")
+        ttk.Label(out_row, textvariable=self.output_var, width=52, anchor="w",
+                  foreground=accent).pack(side="left")
+        ttk.Button(out_row, text="另存为...", command=self._pick_output).pack(side="right")
 
-        ttk.Label(self.root, textvariable=self.status_var,
-                  padding=(14, 2)).pack(anchor="w")
-
-        self.log_box = tk.Text(
-            self.root, height=5, width=92, state="disabled",
-            font=("Consolas", 9), background="#fbfbfc",
-            foreground="#3a3f45", relief="flat",
-            highlightthickness=1, highlightbackground=FLAT["border"],
-            highlightcolor=FLAT["border"])
-        self.log_box.pack(padx=12, pady=(0, 10), fill="x")
+        # 主体分栏：最后 pack，填充剩余空间
+        pw.pack(fill="both", expand=True, padx=8)
 
     # ---------------- 设置持久化（记住上次的素材与参数） ----------------
 
@@ -1822,6 +1960,7 @@ class App:
                 "audio": self.spec.get("audio"),
                 "subtitle": self.spec.get("subtitle"),
                 "eyes": self.spec.get("eyes"),
+                "blink": self.spec.get("blink"),
                 "mode": self.spec.get("mode"),
                 "full_shapes": self.spec.get("full_shapes"),
                 "closed_eye_shapes": self.spec.get("closed_eye_shapes"),
@@ -2120,12 +2259,42 @@ class App:
         self.spec["mode"] = found.get("mode", "overlay")
         self.spec["full_shapes"] = found.get("full_shapes")
         self.spec["closed_eye_shapes"] = found.get("closed_eye_shapes")
+        self.spec["blink"] = found.get("blink")
         # 换项目：旧工程的帧覆盖与自定义口型不再适用，一并清掉
         self.spec["overrides"] = None
         self.spec["custom_shapes"] = None
         if hasattr(self, "custom_shapes_var"):
             self.custom_shapes_var.set("0 个")
         self._refresh_mouth_status()
+        # 识别结果一览：导入出问题时一眼看出是哪一项没对上
+        try:
+            mouth_n = len(detect_mouth_folder(Path(found["mouth"]))) if found.get("mouth") else 0
+            self._append_log(
+                "识别结果：立绘={}｜眨眼={}｜嘴零件={}个｜模式={}".format(
+                    Path(found["character"]).name if found.get("character") else "未识别",
+                    Path(found["blink"]).name if found.get("blink") else "无",
+                    mouth_n,
+                    "贴嘴" if found.get("mode") == "overlay" else "整图切换"))
+            if not found.get("character"):
+                self._append_log(
+                    "没认出立绘：请把无嘴睁眼图命名为 character.png，"
+                    "或命名为「角色名无嘴睁眼.png」；闭眼图命名为 character_blink.png")
+            # 嘴型分辨率差异太大时提醒（归一化会放大小图，可能糊）
+            if found.get("mouth"):
+                from lipsync.renderer import Assets as _A
+                try:
+                    _cfg = build_config(dict(found, advanced={}), None, "auto")
+                    _a = _A(_cfg)
+                    low = [f"{n}（放大 {k:.1f} 倍）"
+                           for n, k in getattr(_a, "mouth_upscale", {}).items() if k > 1.8]
+                    if low:
+                        self._append_log(
+                            "提示：这些嘴型分辨率偏小，放大后可能糊，建议重导出更大尺寸："
+                            + "、".join(low))
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     def _pick_project(self):
         folder = filedialog.askdirectory(title="选择项目文件夹")
@@ -2138,6 +2307,17 @@ class App:
                 self._append_log(f"识别口型 {s}：{Path(path).name}")
             if found.get("closed_eye_shapes"):
                 self._append_log("识别到闭眼立绘，眨眼时自动切换")
+        if found.get("mode") == "overlay" and found.get("mouth"):
+            try:
+                shapes = detect_mouth_folder(Path(found["mouth"]))
+            except Exception:
+                shapes = {}
+            missing = [x for x in ("A", "I", "U", "E", "O", "closed")
+                       if x not in shapes]
+            if missing:
+                self._append_log(
+                    "贴嘴模式缺少嘴零件：" + "、".join(missing)
+                    + "（缺 closed 时闭嘴会用无嘴立绘代替）")
         self._auto_output()
         missing = [k for k in ("character", "mouth", "midi") if not self.spec[k]]
         if missing:
@@ -2150,34 +2330,22 @@ class App:
 
     def _pick_character(self):
         p = filedialog.askopenfilename(
-            title="选择人物立绘（任意命名，会自动识别同组口型）",
+            title="选择人物立绘（任意命名，会自动识别同组的立绘/眨眼图/嘴零件）",
             filetypes=[("图片", "*.png *.jpg *.jpeg *.webp")])
-        if p:
-            g = group_from_file(p)
-            if g and g.get("character"):
-                self._apply_group(g)
-            else:
-                self._set("character", p)
-            # 同目录自动找 eyes_closed.png
-            eyes = Path(p).parent / "eyes_closed.png"
-            if eyes.exists():
-                self._set("eyes", str(eyes))
-
-    def _apply_group(self, g: dict):
-        """应用识别到的整组立绘（自定义命名 / 标准命名通用）。"""
-        self.spec["mode"] = "swap"
-        self.spec["full_shapes"] = g["full_shapes"]
-        self.spec["closed_eye_shapes"] = g["closed_eye_shapes"]
-        self.spec["character"] = g["character"]
-        self.spec["mouth"] = str(Path(g["character"]).parent)
-        self.vars["character"].set(Path(g["character"]).name)
-        self._refresh_mouth_status()
-        for s in ("A", "I", "U", "E", "O", "F", "TH", "L"):
-            if s in g["full_shapes"]:
-                self._append_log(f"识别口型 {s}：{Path(g['full_shapes'][s]).name}")
-        if g["closed_eye_shapes"]:
-            self._append_log("识别到闭眼立绘，眨眼时自动切换")
-        self._auto_output()
+        if not p:
+            return
+        # 优先按"整套素材"识别（贴嘴包或整图切换包）
+        if self._apply_visual_pack(scan_project_folder(Path(p).parent)):
+            return
+        # 否则退回旧的单张/中文分组逻辑
+        g = group_from_file(p)
+        if g and g.get("character"):
+            self._apply_group(g)
+        else:
+            self._set("character", p)
+        eyes = Path(p).parent / "eyes_closed.png"
+        if eyes.exists():
+            self._set("eyes", str(eyes))
 
     def _pick_mouth(self):
         folder = filedialog.askdirectory(title="选择口型素材文件夹（含 a/i/u/e/o/closed）")
@@ -2228,18 +2396,55 @@ class App:
 
     # ---------------- 拖放 ----------------
 
+    def _apply_visual_pack(self, found: dict) -> bool:
+        """把一组视觉素材（立绘/眨眼图/嘴零件/闭眼立绘）整体套用。
+
+        只动视觉素材，不碰乐谱、音频、字幕——拖一张图进来不该把歌换掉。
+        返回 False 表示这组素材不完整（缺立绘或缺口型）。
+        """
+        if not found.get("character"):
+            return False
+        if not (found.get("mouth") or found.get("full_shapes")):
+            return False
+        self.spec["mode"] = found.get("mode", "overlay")
+        self.spec["character"] = found["character"]
+        self.spec["blink"] = found.get("blink")
+        self.spec["mouth"] = found.get("mouth")
+        self.spec["full_shapes"] = found.get("full_shapes")
+        self.spec["closed_eye_shapes"] = found.get("closed_eye_shapes")
+        self.spec["eyes"] = found.get("eyes")
+        self.vars["character"].set(Path(self.spec["character"]).name)
+        self._refresh_mouth_status()
+        try:
+            n = (len(detect_mouth_folder(Path(self.spec["mouth"])))
+                 if self.spec.get("mouth") else 0)
+        except Exception:
+            n = 0
+        self._append_log(
+            "已识别素材包：立绘={}｜眨眼={}｜嘴零件={}个｜模式={}".format(
+                Path(self.spec["character"]).name,
+                Path(self.spec["blink"]).name if self.spec.get("blink") else "无",
+                n, "贴嘴" if self.spec["mode"] == "overlay" else "整图切换"))
+        return True
+
     def _on_drop(self, event):
         for raw in parse_drop_paths(event.data):
             p = Path(raw)
             if p.is_dir():
-                # 拖文件夹：含贴嘴口型 → 口型文件夹；否则按项目文件夹扫描
-                shapes = detect_mouth_folder(p)
-                if shapes:
+                # 拖文件夹：先按"整套素材"识别（立绘 + 眨眼 + 嘴零件）
+                found_dir = scan_project_folder(p)
+                if self._apply_visual_pack(found_dir):
+                    for _k in ("midi", "audio", "subtitle"):
+                        if found_dir.get(_k):
+                            self.spec[_k] = found_dir[_k]
+                            self.vars[_k].set(Path(found_dir[_k]).name)
+                elif detect_mouth_folder(p):
+                    # 只有嘴图、没有立绘：当成纯口型文件夹
                     self.spec["mode"] = "overlay"
                     self.spec["full_shapes"] = None
                     self._set("mouth", str(p))
                 else:
-                    self._apply_scanned(scan_project_folder(p))
+                    self._apply_scanned(found_dir)
                 continue
             ext = p.suffix.lower()
             if ext in (".mid", ".midi", ".ust", ".ustx"):
@@ -2249,18 +2454,156 @@ class App:
             elif ext in AUDIO_EXTS:
                 self._set("audio", str(p))
             elif ext in IMAGE_EXTS:
-                # 带眼/嘴标签的自定义命名 → 自动识别整组
-                g = group_from_file(p)
-                if g and g.get("character"):
-                    self._apply_group(g)
-                elif p.name == "eyes_closed.png":
-                    self._set("eyes", str(p))
-                elif p.name == "character.png" or not self.spec["character"]:
-                    self._set("character", str(p))
+                # 拖一张图：先看它所在文件夹是不是一整套素材
+                if not self._apply_visual_pack(scan_project_folder(p.parent)):
+                    g = group_from_file(p)
+                    if g and g.get("character"):
+                        self._apply_group(g)
+                    elif p.name == "eyes_closed.png":
+                        self._set("eyes", str(p))
+                    elif p.name == "character.png" or not self.spec["character"]:
+                        self._set("character", str(p))
         self._auto_output()
         self._maybe_prepare_embedded()
 
+    def _set_mode(self, mode: str):
+        """切换「贴嘴 / 整图切换」。缺素材时拒绝并说明原因。"""
+        if mode == self.spec.get("mode"):
+            return
+        if mode == "swap":
+            if not (self.spec.get("full_shapes") or {}):
+                messagebox.showinfo(
+                    "还不能切到「整图切换」",
+                    "整图切换需要每个口型一张完整立绘（character_a.png 等）。\n\n"
+                    "请先用上面「口型素材」那一行选择整套立绘，再切回来。")
+                self.mode_var.set(self.spec.get("mode", "overlay"))
+                return
+            self.spec["mode"] = "swap"
+            self._append_log("已切换：整图切换（每个口型一张完整立绘）")
+        else:
+            mouth = self.spec.get("mouth")
+            shapes = detect_mouth_folder(Path(mouth)) if mouth else {}
+            if not shapes:
+                messagebox.showinfo(
+                    "还不能切到「贴嘴模式」",
+                    "贴嘴模式需要一个小嘴素材文件夹，里面放：\n"
+                    "a.png / i.png / u.png / e.png / o.png / closed.png\n\n"
+                    "请先用「口型素材」那一行选择这个文件夹，再切回来。")
+                self.mode_var.set(self.spec.get("mode", "swap"))
+                return
+            self.spec["mode"] = "overlay"
+            self.spec["full_shapes"] = None
+            self._append_log(f"已切换：贴嘴模式（识别到 {len(shapes)} 个嘴型）")
+        self.mode_var.set(self.spec["mode"])
+        self._refresh_mouth_status()
+        self._on_params_changed()
+
+    def _on_mouth_picked(self, x: float, y: float):
+        """面板拖动嘴巴松手后回调：x/y 是原图坐标，写入侧车文件。"""
+        panel = getattr(self, "timeline_panel", None)
+        if panel is not None:
+            panel.end_mouth_pick()
+        p = self.spec.get("character")
+        if not (p and Path(p).exists()):
+            self.status_var.set("嘴部位置已更新（未保存：缺少立绘路径）")
+            return
+        try:
+            with Image.open(p) as im:
+                size = list(im.size)
+            sidecar_path(p).write_text(
+                json.dumps({"anchor_x": x, "anchor_y": y, "image_size": size},
+                           ensure_ascii=False, indent=2),
+                encoding="utf-8")
+            self._append_log(f"嘴部位置已保存：({x:.0f}, {y:.0f})")
+            self.status_var.set("嘴部位置已保存，下次打开自动套用")
+        except Exception as e:
+            self._append_log(f"保存嘴部位置失败：{e}")
+
+    def _open_mouth_scales(self):
+        """逐口型缩放：每个嘴型单独填百分比（相对全局大小）。"""
+        mouth = self.spec.get("mouth")
+        if not mouth:
+            messagebox.showinfo("缺少口型素材", "请先选择口型素材。")
+            return
+        shapes = detect_mouth_folder(Path(mouth))
+        if not shapes:
+            messagebox.showinfo("没有识别到口型", "这个文件夹里没找到 a/i/u/e/o/closed 这类嘴图。")
+            return
+        try:
+            cur = json.loads(self.adv_vars["mouth_scales"].get() or "{}")
+            if not isinstance(cur, dict):
+                cur = {}
+        except Exception:
+            cur = {}
+
+        win = tk.Toplevel(self.root)
+        win.title("逐口型大小（100 = 原始大小）")
+        win.transient(self.root)
+        vals: dict[str, tk.StringVar] = {}
+        ttk.Label(win, text="不同嘴图原本大小差很多时，在这里单独放大/缩小；"
+                            "只影响该口型，不影响其它。",
+                  foreground="#666", wraplength=420).pack(padx=12, pady=(10, 6), anchor="w")
+        body = ttk.Frame(win)
+        body.pack(padx=12, pady=4, fill="x")
+        for i, (name, path) in enumerate(sorted(shapes.items())):
+            row = ttk.Frame(body)
+            row.pack(fill="x", pady=2)
+            ttk.Label(row, text=f"{name}（{Path(path).name}）", width=26,
+                      anchor="w").pack(side="left")
+            var = tk.StringVar(value=str(int(float(cur.get(name, 1.0)) * 100)))
+            vals[name] = var
+            ttk.Entry(row, textvariable=var, width=8).pack(side="left")
+            ttk.Label(row, text="%").pack(side="left")
+
+        def _apply():
+            out = {}
+            for name, var in vals.items():
+                try:
+                    v = float(var.get()) / 100.0
+                except ValueError:
+                    v = 1.0
+                if abs(v - 1.0) > 1e-9:
+                    out[name] = round(v, 3)
+            self.adv_vars["mouth_scales"].set(json.dumps(out, ensure_ascii=False))
+            self._append_log("逐口型大小已更新：" + (
+                "、".join(f"{k}×{v:.2f}" for k, v in out.items()) or "全部 100%"))
+            win.destroy()
+            self._on_params_changed()
+
+        btns = ttk.Frame(win)
+        btns.pack(padx=12, pady=(6, 12), fill="x")
+        ttk.Button(btns, text="应用", command=_apply).pack(side="right", padx=4)
+        ttk.Button(btns, text="取消", command=win.destroy).pack(side="right")
+
+    def _start_mouth_pick(self):
+        """贴嘴模式：直接在预览画面上拖动嘴巴（不弹窗）。"""
+        if self.spec.get("mode") != "overlay":
+            messagebox.showinfo("先切到贴嘴模式", "「拖嘴」只对贴嘴模式有意义。")
+            return
+        if not self.spec.get("character"):
+            messagebox.showinfo("缺少立绘", "请先选择人物立绘。")
+            return
+        panel = getattr(self, "timeline_panel", None)
+        if panel is None:
+            return
+
+        def _try_enter():
+            if panel.has_project() and panel.select_mouth():
+                self.status_var.set(
+                    "框内拖动=移动 · 拖四角=缩放 · 拖顶部圆点=旋转 · 点空白处取消")
+            else:
+                self.status_var.set("预览还没准备好，等一秒再点一次")
+
+        if panel.has_project():
+            _try_enter()
+        else:
+            self.status_var.set("正在准备预览，稍后即可拖动嘴巴…")
+            self._maybe_prepare_embedded()
+            self.root.after(1800, _try_enter)
+
     def _refresh_mouth_status(self):
+        if hasattr(self, "mode_var"):
+            self.mode_var.set(self.spec.get("mode", "overlay"))
         self._update_variant_hint()
         if self.spec.get("mode") == "swap":
             shapes = list((self.spec.get("full_shapes") or {}))
@@ -2445,27 +2788,14 @@ class App:
         return d
 
     def _ensure_anchor(self):
-        """返回嘴巴锚点；失败返回 False（swap 模式 anchor=None）。"""
+        """返回嘴巴锚点；贴嘴模式没标定时用画面中心（可在预览上拖嘴调整）。"""
         if self.spec.get("mode") == "swap":
             return None
         sc = load_sidecar(self.spec["character"])
         if sc:
             return (sc["anchor_x"], sc["anchor_y"])
-        dlg = CalibrationWindow(self.root, self.spec["character"])
-        self.root.wait_window(dlg)
-        if not dlg.result:
-            return False
-        anchor = dlg.result
-        with Image.open(self.spec["character"]) as im:
-            size = list(im.size)
-        sidecar_path(self.spec["character"]).write_text(
-            json.dumps(
-                {"anchor_x": anchor[0], "anchor_y": anchor[1],
-                 "image_size": size},
-                ensure_ascii=False, indent=2),
-            encoding="utf-8")
-        self._append_log("已记住嘴巴位置，下次直接生成。")
-        return anchor
+        self._append_log("嘴还没标定：这次先用画面中心，可在预览上拖嘴调整（松手即保存）")
+        return None
 
     def _start(self, quick: bool):
         if not self._validate():
@@ -2540,11 +2870,12 @@ class App:
         if self.spec.get("mode") == "swap":
             anchor = None
         else:
-            anchor = load_sidecar(self.spec["character"])
+            _sc = load_sidecar(self.spec["character"])
+            anchor = (_sc["anchor_x"], _sc["anchor_y"]) if _sc else None
             if anchor is None:
+                # 没标过也先出预览（嘴在画面中央），拖一下即可
                 self.status_var.set(
-                    "提示：先选好乐谱（MIDI/UST），或标定一次嘴巴位置后才有预览")
-                return
+                    "贴嘴模式：嘴在画面中央 → 点「在预览上拖嘴/标定位置」拖到脸上")
         try:
             adv = {k: v.get() for k, v in self.adv_vars.items()}
             adv["quick"] = False
@@ -2587,11 +2918,12 @@ class App:
         if self.spec.get("mode") == "swap":
             anchor = None
         else:
-            anchor = load_sidecar(self.spec["character"])
+            _sc = load_sidecar(self.spec["character"])
+            anchor = (_sc["anchor_x"], _sc["anchor_y"]) if _sc else None
             if anchor is None:
+                # 没标过也先出预览：嘴默认在画面中央，用户拖一下就行
                 self.status_var.set(
-                    "提示：贴嘴模式需要先标定嘴巴位置（开始生成时会弹出标点窗口，点一下即可）")
-                return
+                    "贴嘴模式：嘴在画面中央 → 点「在预览上拖嘴/标定位置」拖到脸上")
 
         self._preparing_editor = True
         self.status_var.set("正在加载时间轴预览…")
@@ -2859,6 +3191,18 @@ class App:
         self.log_box.configure(state="disabled")
 
 
+def _log_uncaught(exc_type, exc, tb):
+    """pythonw 没有控制台，未捕获异常写文件，方便排查。"""
+    try:
+        with open(Path(__file__).with_name("启动错误.log"), "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
+            traceback.print_exception(exc_type, exc, tb, file=f)
+            f.write("\n")
+    except Exception:
+        pass
+    sys.__excepthook__(exc_type, exc, tb)
+
+
 def main():
     if _DND_AVAILABLE:
         root = TkinterDnD.Tk()
@@ -2869,4 +3213,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.excepthook = _log_uncaught
     main()

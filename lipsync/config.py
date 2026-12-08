@@ -40,6 +40,8 @@ DEFAULT_CONFIG = {
 
     "character": {
         "path": "assets/character.png",
+        # 贴嘴模式的无嘴闭眼立绘（整张身体，眨眼时替换基础立绘）
+        "blink_path": None,
         "x": 640,                  # 立绘中心锚点（画布坐标）
         "y": 400,
         "scale": 0.9,
@@ -115,7 +117,14 @@ DEFAULT_CONFIG = {
         # 口型素材锚点：嘴巴贴图中心在画布上的位置（不做待机动作时的基准位置）
         "anchor_x": 640,
         "anchor_y": 480,
-        "scale": 0.9,
+        "scale": 0.9,           # 嘴的整体大小
+        "stretch_x": 1.0,       # 横向额外拉伸（1.0 = 不拉伸）
+        "stretch_y": 1.0,       # 纵向额外拉伸（调"张嘴幅度"最有用）
+        "mirror": False,        # 左右镜像（画的是左脸嘴、贴到右脸时用）
+        "rotation": 0,          # 旋转角度（度，顺时针为正，用于歪头的角色）
+        "trim": True,           # 加载嘴图时自动裁掉透明留白（不同图的边距不会影响大小）
+        "normalize": False,     # 默认关闭：不同嘴型按原尺寸显示，用"逐口型缩放"自己调
+        "scales": {},           # 逐口型缩放 {"A": 1.2, "closed": 3.0}（相对全局）
         # 口型名 -> PNG 路径。键名可以自定义，但至少要能覆盖六个基础口型
         "shapes": {
             "A": "assets/mouth/a.png",
